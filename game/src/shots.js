@@ -1,80 +1,82 @@
-// The screenshot scenes behind ?shot=start|race|duel|finish. Each one plays
-// the real rules forward from a fresh world for a fixed number of steps, the
-// player car steered by the same autopilot the AI uses, so the frame is what
-// a short race really looks like and the same seed always gives the same
-// frame. The duel scene runs until the player is on the final lap and tucked
-// up behind the leader; the finish scene runs until the player takes the
-// chequered flag.
+// The screenshot scenes behind ?shot=start|play|duel|end. Each one plays the real rules
+// forward from a fresh world for a fixed number of steps, steered by a simple autopilot
+// (hold the centre of the road, lift for sharp bends, dodge a rival right ahead), so the
+// frame is what a short game really looks like and the same seed always gives the same frame.
 
-import { STEP } from './config.js';
-import { PHASE_TITLE } from './world.js';
-import { aiDrive } from './cars.js';
+import { PLAYER, STEP } from './config.js';
+import { EVENT_FINISH } from './world.js';
 import { SCREEN_OVER, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
+import { segmentAt } from './track.js';
 
-const RACE_SECONDS = 20;
-const DUEL_LIMIT_SECONDS = 150;
-const FINISH_LIMIT_SECONDS = 180;
-const DUEL_GAP = 220;
+const START_SECONDS = 6;
+const PLAY_SECONDS = 16;
+const DUEL_SECONDS = 16;
+const END_LIMIT_SECONDS = 420;
 
-/** The autopilot's drive for the player car this step. */
-function autopilot(world) {
-  const state = world.state;
-  return aiDrive(state.player, state.track, state.player.progress, state.cars);
-}
-
-/** Run the countdown through, then race with the autopilot for `seconds`. */
-function raceFor(world, seconds) {
-  const steps = Math.floor(seconds / STEP);
-  for (let i = 0; i < steps; i += 1) {
-    if (world.state.phase === 'countdown' || world.state.phase === 'race' || world.state.phase === 'finish') {
-      world.step(STEP, autopilot(world));
+/** Steer toward the racing line, lift off for a sharp bend, dodge a rival right ahead. */
+export function autopilot(state) {
+  const p = state.player;
+  const seg = segmentAt(state.track, p.dist);
+  let steer = -p.x * 2.0 - seg.curve * 0.35;
+  let brake = false;
+  if (Math.abs(seg.curve) > 2.2 && p.speed > 235) brake = true;
+  for (const rival of state.rivals) {
+    const dz = rival.dist - p.dist;
+    if (dz > 0 && dz < 130 && Math.abs(rival.x - p.x) < 0.35) {
+      steer += p.x < rival.x ? -1.2 : 1.2;
     }
-    if (world.state.player.finished) break;
   }
+  return {
+    steer: Math.max(-1, Math.min(1, steer)),
+    accel: !brake,
+    brake,
+    drift: false,
+  };
 }
 
 /**
- * Set `world` to the named scene (start, race, duel or finish; any other name
- * is start) and return the screen to draw over it and the best time to show.
+ * Set `world` to the named scene and return the screen to draw over it. The title scene
+ * drives itself as an attract mode; play/duel drive the race; end drives to the finish.
  */
 export function stageShot(name, world) {
+  const state = world.state;
   world.reset();
-  if (name !== 'race' && name !== 'duel' && name !== 'finish') {
-    // Title: a few seconds of attract-mode racing behind the panel.
-    world.startCountdown();
-    raceFor(world, 4);
-    world.state.phase = PHASE_TITLE;
-    return { screen: SCREEN_TITLE, best: 0 };
+  if (name !== 'play' && name !== 'duel' && name !== 'end') {
+    // Attract mode: the race runs behind the menu, nobody counts the laps.
+    state.raceState = 'racing';
+    state.goAt = 0;
+    for (const car of [state.player, ...state.rivals]) car.lapStart = 0;
+    for (let i = 0; i < START_SECONDS / STEP; i += 1) world.step(STEP, autopilot(state));
+    state.banner = null;
+    return { screen: SCREEN_TITLE };
   }
-
-  world.startCountdown();
-  if (name === 'race') {
-    raceFor(world, RACE_SECONDS);
-    return { screen: SCREEN_PLAY, best: 0 };
-  }
-
   if (name === 'duel') {
-    const limit = Math.floor(DUEL_LIMIT_SECONDS / STEP);
-    for (let i = 0; i < limit; i += 1) {
-      world.step(STEP, autopilot(world));
-      const player = world.state.player;
-      // The duel is against the nearest rival, not the leader when that is us.
-      const rivalIndex = world.state.positions[0] === 0 ? world.state.positions[1] : world.state.positions[0];
-      const rival = world.state.cars[rivalIndex];
-      const gap = Math.abs(rival.progress - player.progress);
-      const near = Math.hypot(rival.x - player.x, rival.y - player.y);
-      if (player.lap >= 5 && gap < 35 && near < 160) break;
-      if (player.finished) break;
+    state.raceState = 'racing';
+    state.goAt = 0;
+    for (const car of [state.player, ...state.rivals]) car.lapStart = 0;
+    // Put the nearest rival well ahead and alongside, so the frame shows a duel: the
+    // player gains on it during the staging drive but does not catch it.
+    const rival = state.rivals[0];
+    rival.dist = state.player.dist + 1400;
+    rival.x = 0.55;
+    rival.speed = state.player.speed;
+    for (let i = 0; i < DUEL_SECONDS / STEP; i += 1) {
+      world.step(STEP, autopilot(state));
+      if (state.raceState === 'finished') break;
     }
-    return { screen: SCREEN_PLAY, best: 0 };
+    state.banner = null;
+    return { screen: SCREEN_PLAY };
   }
-
-  // Finish: race to the flag, then let the field settle behind the panel.
-  const limit = Math.floor(FINISH_LIMIT_SECONDS / STEP);
-  for (let i = 0; i < limit; i += 1) {
-    world.step(STEP, autopilot(world));
-    if (world.state.player.finished) break;
+  state.raceState = 'racing';
+  state.goAt = 0;
+  for (const car of [state.player, ...state.rivals]) car.lapStart = 0;
+  const limit = name === 'end' ? END_LIMIT_SECONDS : PLAY_SECONDS;
+  for (let i = 0; i < limit / STEP; i += 1) {
+    const events = world.step(STEP, autopilot(state));
+    if (events & EVENT_FINISH) break;
+    if (name === 'play') continue;
   }
-  raceFor(world, 2);
-  return { screen: SCREEN_OVER, best: 0 };
+  state.banner = null;
+  if (name === 'end') return { screen: state.raceState === 'finished' ? SCREEN_OVER : SCREEN_PLAY };
+  return { screen: SCREEN_PLAY };
 }
