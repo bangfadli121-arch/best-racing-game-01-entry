@@ -1,107 +1,90 @@
-// Every tuning number and colour for Emberline GP in one place.
-// The playfield is a fixed 1280x480 logical area (widescreen, so a 1280x480
-// screenshot shows the whole circuit); the renderer scales it to the window,
-// so no rule below depends on the screen size.
+// Every tuning number and colour in one place. The playfield is a fixed 1280x720 logical
+// area; the renderer scales it to the window, so no rule below depends on the screen size.
 
-export const FIELD = { width: 1280, height: 480 };
+export const FIELD = { width: 1280, height: 720 };
 
 /** The simulation's fixed step, in seconds: 60 updates a second whatever the display's rate. */
 export const STEP = 1 / 60;
 
-/** How many laps make a race. */
-export const LAPS = 5;
+/** One road segment, in world units, and the road's half-width in the same units. */
+export const SEG_LEN = 100;
+export const ROAD_WIDTH = 2100;
+export const DRAW_DISTANCE = 190;
 
-/** How many cars share the grid: the player plus five AI rivals. */
-export const CAR_COUNT = 6;
+/** How far the camera sits above the road, per camera mode (C cycles them). */
+export const CAMERAS = [
+  { name: 'NEAR CHASE', height: 980, carW: 232, carY: 706 },
+  { name: 'FAR CHASE', height: 1480, carW: 188, carY: 694 },
+  { name: 'HIGH CHASE', height: 2250, carW: 152, carY: 676 },
+];
+export const CAMERA_DEPTH = 0.84;
 
-/** Track ribbon: half the asphalt width, and how far a car may stray past the
- *  edge before the wall pushes it back. */
-export const TRACK = {
-  halfWidth: 34,
-  wallGive: 16,
-  /** Beyond this distance from the centreline the car is in the deep rough. */
-  roughAt: 62,
-};
-
-/** Player car physics, in pixels and seconds. */
 export const PLAYER = {
-  accel: 340,
-  brake: 520,
-  reverseAccel: 200,
-  maxSpeed: 335,
-  boostMaxSpeed: 430,
-  boostAccel: 620,
-  /** Steering rate at full lock, radians per second, scaled by speed. */
-  steerRate: 2.6,
-  /** How fast sideways velocity bleeds off: high grip on asphalt, low while drifting. */
-  gripRoad: 7.5,
-  gripDrift: 1.4,
-  gripRough: 3.5,
-  /** Top speed multiplier on the rough. */
-  roughSpeed: 0.55,
-  /** Speed above which holding Space starts a drift. */
-  driftMinSpeed: 150,
-  /** Seconds a boost pad's push lasts. */
-  boostTime: 1.1,
+  maxSpeed: 300,
+  accel: 150,
+  brake: 340,
+  coast: 26,
+  offRoadMax: 135,
+  steerRate: 2.3,
+  driftSteer: 2.1,
+  driftDrag: 34,
+  /** World width of a car, used to project rivals onto the road. */
+  widthWorld: 430,
 };
 
-/** One rival's character: top speed, punch out of corners, cornering grip and
- *  how eagerly it chases the racing line. Skill spreads the field; rubber
- *  banding (in world.js) keeps the race close anyway. */
+export const RACE = { laps: 5 };
+
+/** The six drivers. The player always starts last, on the grid behind the line. */
 export const DRIVERS = [
-  { name: 'EMBER', color: '#ff7a1a', accent: '#ffd166', maxSpeed: 332, accel: 312, grip: 7.2, lookahead: 150 },
-  { name: 'TEAL', color: '#14b8a6', accent: '#a7f3d0', maxSpeed: 328, accel: 304, grip: 7.0, lookahead: 140 },
-  { name: 'ORCHID', color: '#a855f7', accent: '#e9d5ff', maxSpeed: 322, accel: 300, grip: 6.8, lookahead: 135 },
-  { name: 'AZURE', color: '#3b82f6', accent: '#bfdbfe', maxSpeed: 318, accel: 296, grip: 6.8, lookahead: 130 },
-  { name: 'VOLT', color: '#eab308', accent: '#fef08a', maxSpeed: 314, accel: 292, grip: 6.6, lookahead: 125 },
-  { name: 'MAGENTA', color: '#ec4899', accent: '#fbcfe8', maxSpeed: 310, accel: 288, grip: 6.6, lookahead: 120 },
+  { name: 'YOU', color: '#ff7a1a', number: 7, skill: 1.0 },
+  { name: 'VEGA', color: '#9d6bff', number: 12, skill: 0.97 },
+  { name: 'REYES', color: '#ffd23f', number: 23, skill: 0.95 },
+  { name: 'TANAKA', color: '#7dff5a', number: 44, skill: 0.93 },
+  { name: 'LINDQVIST', color: '#ff2e88', number: 31, skill: 0.91 },
+  { name: 'OKAFOR', color: '#35e0ff', number: 8, skill: 0.89 },
 ];
 
-/** Rubber banding: how much an AI's target speed moves with its gap to the
- *  player, in pixels of race progress. Ahead of the player it eases off,
- *  behind it it digs in; clamped so it never looks rigged. */
-export const RUBBER = { perPixel: 0.045, maxSlow: 26, maxPush: 40 };
+/** Pace multipliers for the AI field, picked on the menu. */
+export const PACE = {
+  rookie: { label: 'ROOKIE', factor: 0.8, rivals: 0.86 },
+  pro: { label: 'PRO', factor: 0.9, rivals: 0.93 },
+  legend: { label: 'LEGEND', factor: 0.97, rivals: 0.99 },
+};
 
-/** Boost pads sit on the two straights: centreline segment ranges (fractions
- *  of the loop) where a car picks up a boost. */
-export const BOOST_PADS = [
-  { from: 0.055, to: 0.115, label: 'BOOST' },
-  { from: 0.545, to: 0.605, label: 'BOOST' },
-];
+/** Eight livery colours for the player's car. */
+export const LIVERIES = ['#ff7a1a', '#ff2e88', '#35e0ff', '#7dff5a', '#ffd23f', '#9d6bff', '#ff4757', '#f5efdf'];
 
 export const PALETTE = {
-  backdrop: '#170f1c',
-  /** Dusk ground: deep plum at the top, burnt sienna low down. */
-  groundTop: '#3a1c40',
-  groundMid: '#5c2a33',
-  groundBottom: '#241019',
-  sunGlow: 'rgba(255, 122, 26, 0.55)',
-  sunCore: '#ffb347',
-  asphalt: '#26262e',
-  asphaltEdge: '#f5efe2',
-  centreDash: '#d8d2c0',
-  curbRed: '#e5484d',
-  curbWhite: '#f5efe2',
-  tree: '#241a2e',
-  treeRim: '#4a2c44',
-  tyre: '#15151a',
-  tyreRing: '#e8e2d4',
-  grandstand: '#2e2138',
-  hudBar: 'rgba(14, 8, 16, 0.88)',
-  hudLine: '#ff7a1a',
-  text: '#f5efe2',
-  muted: '#b9a8b5',
-  gold: '#ffd166',
-  cyan: '#2dd4bf',
-  panel: 'rgba(20, 12, 24, 0.92)',
-  panelEdge: '#ff7a1a',
-  smoke: 'rgba(220, 210, 200, 0.5)',
-  spark: '#ffd166',
-  boostPad: 'rgba(45, 212, 191, 0.28)',
-  boostPadEdge: '#2dd4bf',
+  backdrop: '#120b26',
+  skyTop: '#1a0b33',
+  skyMid: '#4b1d5e',
+  skyLow: '#c2415a',
+  horizon: '#ff8a3d',
+  sunCore: '#ffe9a3',
+  sunGlow: '#ffb347',
+  sea: '#2a1650',
+  mountainFar: '#3a1c55',
+  mountainNear: '#241038',
+  grassDark: '#201444',
+  grassLight: '#271a4f',
+  roadDark: '#353155',
+  roadLight: '#3d3a60',
+  rumbleDark: '#ff4757',
+  rumbleLight: '#f5efdf',
+  line: '#f5efdf',
+  panel: 'rgba(18, 11, 38, 0.82)',
+  panelEdge: 'rgba(245, 239, 223, 0.16)',
+  text: '#f5efdf',
+  muted: 'rgba(245, 239, 223, 0.62)',
+  amber: '#ffb347',
+  ember: '#ff6a3d',
+  magenta: '#ff2e88',
+  cyan: '#35e0ff',
+  acid: '#7dff5a',
 };
 
 export const FONT = 'system-ui, -apple-system, "Segoe UI", sans-serif';
+export const DISPLAY_FONT = '"Arial Black", "Arial Bold", Impact, system-ui, sans-serif';
 
-/** Where the best total time is kept between visits (this browser only). */
-export const BEST_KEY = 'emberline-gp.best-ms';
+/** Where the best lap (milliseconds) is kept between visits (this browser only). */
+export const BEST_KEY = 'emberline-gp.best-lap-ms';
