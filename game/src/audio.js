@@ -1,95 +1,96 @@
-// Engine and drift sound, synthesised with WebAudio — no audio files. Everything is guarded:
-// audio only starts after a user gesture, and any failure leaves the game silent, never broken.
+// Tiny WebAudio sound: an engine hum that follows speed, a skid hiss while
+// drifting, countdown beeps and a finish jingle. No audio files, everything
+// is synthesised, and it only starts after the first user gesture.
 
 export function createAudio() {
   let ctx = null;
-  let oscA = null;
-  let oscB = null;
-  let filter = null;
+  let engine = null;
   let engineGain = null;
-  let noiseGain = null;
-  let muted = false;
-  let started = false;
+  let skid = null;
+  let skidGain = null;
+  let enabled = true;
 
-  function start() {
-    if (started) return;
-    started = true;
+  function ensure() {
+    if (ctx) return true;
     try {
-      const AC = window.AudioContext ?? window.webkitAudioContext;
-      if (!AC) return;
+      const AC = window.AudioContext || window.webkitAudioContext;
       ctx = new AC();
-      filter = ctx.createBiquadFilter();
-      filter.type = 'lowpass';
-      filter.frequency.value = 900;
-      filter.Q.value = 2;
-      engineGain = ctx.createGain();
-      engineGain.gain.value = 0;
-      filter.connect(engineGain);
-      engineGain.connect(ctx.destination);
-      oscA = ctx.createOscillator();
-      oscA.type = 'sawtooth';
-      oscA.frequency.value = 60;
-      oscA.connect(filter);
-      oscB = ctx.createOscillator();
-      oscB.type = 'square';
-      oscB.frequency.value = 90;
-      const oscBGain = ctx.createGain();
-      oscBGain.gain.value = 0.4;
-      oscB.connect(oscBGain);
-      oscBGain.connect(filter);
-      oscA.start();
-      oscB.start();
-      // Looped noise for tyre drift.
-      const length = ctx.sampleRate * 1;
-      const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
-      const data = buffer.getChannelData(0);
-      for (let i = 0; i < length; i += 1) data[i] = Math.random() * 2 - 1;
-      const noise = ctx.createBufferSource();
-      noise.buffer = buffer;
-      noise.loop = true;
-      const noiseFilter = ctx.createBiquadFilter();
-      noiseFilter.type = 'bandpass';
-      noiseFilter.frequency.value = 1100;
-      noiseGain = ctx.createGain();
-      noiseGain.gain.value = 0;
-      noise.connect(noiseFilter);
-      noiseFilter.connect(noiseGain);
-      noiseGain.connect(ctx.destination);
-      noise.start();
     } catch {
-      ctx = null;
+      return false;
     }
+    engine = ctx.createOscillator();
+    engine.type = 'sawtooth';
+    engineGain = ctx.createGain();
+    engineGain.gain.value = 0;
+    const engineFilter = ctx.createBiquadFilter();
+    engineFilter.type = 'lowpass';
+    engineFilter.frequency.value = 900;
+    engine.connect(engineFilter);
+    engineFilter.connect(engineGain);
+    engineGain.connect(ctx.destination);
+    engine.start();
+
+    const noiseBuf = ctx.createBuffer(1, ctx.sampleRate, ctx.sampleRate);
+    const data = noiseBuf.getChannelData(0);
+    for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+    skid = ctx.createBufferSource();
+    skid.buffer = noiseBuf;
+    skid.loop = true;
+    const skidFilter = ctx.createBiquadFilter();
+    skidFilter.type = 'bandpass';
+    skidFilter.frequency.value = 1400;
+    skidGain = ctx.createGain();
+    skidGain.gain.value = 0;
+    skid.connect(skidFilter);
+    skidFilter.connect(skidGain);
+    skidGain.connect(ctx.destination);
+    skid.start();
+    return true;
   }
 
-  /** speedRatio 0..1, drifting true while the handbrake is held, active while racing. */
-  function update(speedRatio, drifting, active) {
-    if (!ctx || muted) return;
-    try {
-      if (ctx.state === 'suspended') void ctx.resume();
+  function beep(freq, dur, vol, when = 0) {
+    if (!ctx || !enabled) return;
+    const t = ctx.currentTime + when;
+    const o = ctx.createOscillator();
+    const g = ctx.createGain();
+    o.type = 'square';
+    o.frequency.value = freq;
+    g.gain.setValueAtTime(vol, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    o.connect(g);
+    g.connect(ctx.destination);
+    o.start(t);
+    o.stop(t + dur + 0.02);
+  }
+
+  return {
+    unlock() {
+      if (ensure() && ctx.state === 'suspended') ctx.resume();
+    },
+    setEnabled(v) {
+      enabled = v;
+      if (!v && engineGain) engineGain.gain.value = 0;
+      if (!v && skidGain) skidGain.gain.value = 0;
+    },
+    isEnabled() {
+      return enabled;
+    },
+    engine(speedFrac, drifting) {
+      if (!ctx || !enabled) return;
       const t = ctx.currentTime;
-      const freq = 55 + speedRatio * 175;
-      oscA.frequency.setTargetAtTime(freq, t, 0.06);
-      oscB.frequency.setTargetAtTime(freq * 1.5, t, 0.06);
-      filter.frequency.setTargetAtTime(500 + speedRatio * 1600, t, 0.08);
-      engineGain.gain.setTargetAtTime(active ? 0.045 + speedRatio * 0.05 : 0, t, 0.1);
-      noiseGain.gain.setTargetAtTime(drifting && active ? 0.05 : 0, t, 0.08);
-    } catch {
-      // Silence is always an acceptable fallback.
-    }
-  }
-
-  function toggleMute() {
-    muted = !muted;
-    if (ctx && engineGain) {
-      try {
-        engineGain.gain.setTargetAtTime(0, ctx.currentTime, 0.05);
-        noiseGain.gain.setTargetAtTime(0, ctx.currentTime, 0.05);
-      } catch {
-        // Ignore.
-      }
-    }
-    return muted;
-  }
-
-  return { start, update, toggleMute, isMuted: () => muted };
+      engine.frequency.setTargetAtTime(52 + speedFrac * 165, t, 0.06);
+      engineGain.gain.setTargetAtTime(0.05 + speedFrac * 0.05, t, 0.1);
+      skidGain.gain.setTargetAtTime(drifting ? 0.05 : 0, t, 0.08);
+    },
+    countBeep(final) {
+      beep(final ? 880 : 440, 0.16, 0.12);
+    },
+    lapBeep() {
+      beep(660, 0.1, 0.1);
+      beep(880, 0.14, 0.1, 0.1);
+    },
+    finishJingle() {
+      [523, 659, 784, 1047].forEach((f, i) => beep(f, 0.22, 0.12, i * 0.14));
+    },
+  };
 }
