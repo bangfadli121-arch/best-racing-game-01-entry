@@ -1,91 +1,109 @@
-// The track: a closed loop of segments, each with a curve, built once from a seed. The road
-// is a sequence of 100-unit segments; the renderer accumulates each segment's curve into the
-// bends, the classic pseudo-3D trick. Roadside dressing (palms, billboards, the start gantry)
-// is seeded too, so the same seed always builds the same circuit.
-//
-// The lap is the whole segment list: a car completes a lap when its distance wraps past the
-// end of the list (see world.js — the wrap only counts once the car has passed halfway, which
-// is the fix for the old lap bug).
+// The track: 180 segments of Sunset Circuit, built once from the profile in
+// config.js. Each segment knows its curve, its world x (the road snakes
+// sideways as curves accumulate) and the scenery planted beside it. The
+// minimap loop is the same curves integrated into a top-down path, then
+// gently closed so the loop meets itself.
 
-import { ROAD_WIDTH, SEG_LEN } from './config.js';
+import { SEG_LEN, SEGMENTS, PROFILE, ROAD_HALF, WORLD_SEED } from './config.js';
+import { makeRng, range, pick, chance } from './random.js';
 
-/**
- * [segments, curve] pairs: a bend profile with long straights, sweepers and one hairpin.
- * Positive curve bends one way, negative the other. The sum of the profile is small on
- * purpose: the road snakes through the sunset instead of curling into a knot.
- */
-const PROFILE = [
-  [14, 0],
-  [8, 0.6],
-  [6, 0],
-  [10, -1.3],
-  [8, 0],
-  [12, 2.1],
-  [6, 0],
-  [6, -2.6],
-  [10, 0],
-  [10, 1.5],
-  [8, 0],
-  [14, -0.9],
-  [10, 0],
-  [8, 3.1],
-  [12, 0],
-  [8, -1.9],
-  [10, 0],
-];
+const SPRITE_TYPES = ['pine', 'palm', 'bush', 'rock'];
 
-/** Billboard panels beside the road. The text is short on purpose: it must fit its panel. */
-const BILLBOARDS = [
-  { at: 24, text: 'SUNSET GP', side: 1 },
-  { at: 52, text: 'EMBERLINE', side: -1 },
-  { at: 88, text: 'ZERO ASSETS', side: 1 },
-  { at: 122, text: 'MAKE.FUN', side: -1 },
-];
-
-export function buildTrack(random) {
+function buildSegments() {
   const segments = [];
-  let index = 0;
+  let curveList = [];
   for (const [count, curve] of PROFILE) {
-    for (let n = 0; n < count; n += 1) {
-      const sprites = [];
-      // Palms: seeded, most segments on one side or the other, kept clear of the road.
-      if (random() < 0.42) {
-        const side = random() < 0.5 ? -1 : 1;
-        sprites.push({ kind: 'palm', side, offset: 1.5 + random() * 1.6, scale: 0.75 + random() * 0.7 });
-      }
-      if (random() < 0.1) {
-        const side = random() < 0.5 ? -1 : 1;
-        sprites.push({ kind: 'palm', side, offset: 2.6 + random() * 1.8, scale: 1.0 + random() * 0.8 });
-      }
-      segments.push({
-        index,
-        curve,
-        // World x stays 0: bends come from the render loop accumulating the curve, the
-        // classic pseudo-3D trick, so the road never drifts off screen.
-        p1: { world: { x: 0, y: 0, z: index * SEG_LEN } },
-        p2: { world: { x: 0, y: 0, z: (index + 1) * SEG_LEN } },
-        sprites,
-        shade: Math.floor(index / 3) % 2 === 0,
-      });
-      index += 1;
-    }
+    for (let i = 0; i < count; i++) curveList.push(curve);
   }
-  for (const board of BILLBOARDS) {
-    if (board.at < segments.length) {
-      segments[board.at].sprites.push({ kind: 'billboard', side: board.side, offset: 2.1, text: board.text });
-    }
-  }
-  // The start gantry stands over the start/finish line, segment 0.
-  segments[0].sprites.push({ kind: 'gantry', side: 0, offset: 0, text: 'SUNSET GP' });
+  // Safety: the profile must fill the lap exactly.
+  while (curveList.length < SEGMENTS) curveList.push(0);
+  curveList = curveList.slice(0, SEGMENTS);
 
-  const length = segments.length * SEG_LEN;
-  return { segments, length, roadWidth: ROAD_WIDTH, segLen: SEG_LEN };
+  // World x snakes sideways: each segment's offset grows with the curve.
+  let x = 0;
+  let dx = 0;
+  for (let n = 0; n < SEGMENTS; n++) {
+    const curve = curveList[n];
+    const seg = {
+      index: n,
+      curve,
+      p1: { world: { x, y: 0, z: n * SEG_LEN }, camera: {}, screen: {} },
+      p2: { world: { x: x + dx, y: 0, z: (n + 1) * SEG_LEN }, camera: {}, screen: {} },
+      sprites: [],
+      clip: 0,
+    };
+    segments.push(seg);
+    x = x + dx;
+    dx = dx + curve * 0.06;
+  }
+  return segments;
 }
 
-/** The segment a distance along the track falls in. */
-export function segmentAt(track, dist) {
-  const total = track.length;
-  let d = dist % total;
-  if (d < 0) d += total;
-  return track.segments[Math.floor(d / SEG_LEN)];
+function plantScenery(segments) {
+  const rng = makeRng(WORLD_SEED);
+  // A few landmark buildings far out on the horizon, left and right.
+  const buildingSpots = [26, 58, 97, 131, 158];
+  for (const n of buildingSpots) {
+    const side = n % 2 === 0 ? -1 : 1;
+    segments[n].sprites.push({
+      type: 'building',
+      offset: side * range(rng, 9, 13),
+      w: range(rng, 5, 9),
+      h: range(rng, 3, 5.5),
+    });
+  }
+  for (let n = 3; n < SEGMENTS; n++) {
+    const seg = segments[n];
+    // Keep the start/finish straight clean so the checkered line reads.
+    if (n < 4) continue;
+    // Far scenery: the open desert. Trees, bushes and rocks scattered well
+    // away from the road, never a fence hugging it.
+    const count = chance(rng, 0.65) ? 1 : chance(rng, 0.6) ? 2 : 0;
+    for (let i = 0; i < count; i++) {
+      const side = chance(rng, 0.5) ? -1 : 1;
+      const type = pick(rng, SPRITE_TYPES);
+      const far = type === 'palm' ? range(rng, 2.6, 5.5) : range(rng, 3.2, 9.5);
+      seg.sprites.push({
+        type,
+        offset: side * far,
+        w: type === 'rock' ? range(rng, 1.2, 2.4) : range(rng, 2.2, 4.2),
+        h: type === 'rock' ? range(rng, 0.8, 1.6) : range(rng, 2.6, 5.2),
+      });
+    }
+  }
+}
+
+// The minimap loop is a schematic of the circuit: a bean-shaped loop with
+// a waist, drawn as a fixed parametric curve with one point per segment, so
+// a distance along the lap maps straight onto a point on the loop. (The
+// driving curves sum to far less than a full turn, so integrating them
+// would draw a scribble, not a circuit.)
+function buildMinimap() {
+  const pts = [];
+  for (let n = 0; n < SEGMENTS; n++) {
+    const a = (n / SEGMENTS) * Math.PI * 2;
+    const r = 1 + 0.28 * Math.sin(2 * a + 0.6) + 0.12 * Math.sin(3 * a);
+    const x = Math.cos(a) * r * 100;
+    const y = Math.sin(a) * r * 78 - 14 * Math.sin(a);
+    pts.push([x, y]);
+  }
+  return pts;
+}
+
+export function buildTrack() {
+  const segments = buildSegments();
+  plantScenery(segments);
+  const minimap = buildMinimap();
+  return {
+    segments,
+    minimap,
+    length: SEGMENTS * SEG_LEN,
+    roadHalf: ROAD_HALF,
+  };
+}
+
+// Segment index for a distance along the lap, wrapping around.
+export function segmentAt(track, z) {
+  const wrapped = ((z % track.length) + track.length) % track.length;
+  return track.segments[Math.floor(wrapped / SEG_LEN) % SEGMENTS];
 }
