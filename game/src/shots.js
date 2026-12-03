@@ -1,82 +1,113 @@
-// The screenshot scenes behind ?shot=start|play|duel|end. Each one plays the real rules
-// forward from a fresh world for a fixed number of steps, steered by a simple autopilot
-// (hold the centre of the road, lift for sharp bends, dodge a rival right ahead), so the
-// frame is what a short game really looks like and the same seed always gives the same frame.
+// Screenshot and playtest hooks. `?shot=start|play|turn|duel|end` puts the
+// game in a fixed, deterministic state so a screenshot is a render of the
+// game itself, never a lucky frame. `?auto=1` hands the wheel to the
+// autopilot so the whole race can be playtested hands-free.
 
-import { PLAYER, STEP } from './config.js';
-import { EVENT_FINISH } from './world.js';
-import { SCREEN_OVER, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
-import { segmentAt } from './track.js';
+import { TRACK_LEN, SEG_LEN, LAPS } from './config.js';
+import { createWorld, autopilotInput, stepWorld } from './world.js';
 
-const START_SECONDS = 6;
-const PLAY_SECONDS = 16;
-const DUEL_SECONDS = 16;
-const END_LIMIT_SECONDS = 420;
-
-/** Steer toward the racing line, lift off for a sharp bend, dodge a rival right ahead. */
-export function autopilot(state) {
-  const p = state.player;
-  const seg = segmentAt(state.track, p.dist);
-  let steer = -p.x * 2.0 - seg.curve * 0.35;
-  let brake = false;
-  if (Math.abs(seg.curve) > 2.2 && p.speed > 235) brake = true;
-  for (const rival of state.rivals) {
-    const dz = rival.dist - p.dist;
-    if (dz > 0 && dz < 130 && Math.abs(rival.x - p.x) < 0.35) {
-      steer += p.x < rival.x ? -1.2 : 1.2;
-    }
-  }
+export function readQuery() {
+  const q = new URLSearchParams(window.location.search);
   return {
-    steer: Math.max(-1, Math.min(1, steer)),
-    accel: !brake,
-    brake,
-    drift: false,
+    shot: q.get('shot') || '',
+    auto: q.get('auto') === '1',
+    seed: Number(q.get('seed') || 1),
   };
 }
 
-/**
- * Set `world` to the named scene and return the screen to draw over it. The title scene
- * drives itself as an attract mode; play/duel drive the race; end drives to the finish.
- */
-export function stageShot(name, world) {
-  const state = world.state;
-  world.reset();
-  if (name !== 'play' && name !== 'duel' && name !== 'end') {
-    // Attract mode: the race runs behind the menu, nobody counts the laps.
-    state.raceState = 'racing';
-    state.goAt = 0;
-    for (const car of [state.player, ...state.rivals]) car.lapStart = 0;
-    for (let i = 0; i < START_SECONDS / STEP; i += 1) world.step(STEP, autopilot(state));
-    state.banner = null;
-    return { screen: SCREEN_TITLE };
+// The four shots the entry ships: menu, the checkered start, a bend with a
+// rival ahead, and the finish screen.
+export function applyShot(world, name) {
+  const p = world.player;
+  if (name === 'start') {
+    world.state = 'menu';
+    world.livery = 0;
+    world._attractZ = 260;
+    return;
   }
-  if (name === 'duel') {
-    state.raceState = 'racing';
-    state.goAt = 0;
-    for (const car of [state.player, ...state.rivals]) car.lapStart = 0;
-    // Put the nearest rival well ahead and alongside, so the frame shows a duel: the
-    // player gains on it during the staging drive but does not catch it.
-    const rival = state.rivals[0];
-    rival.dist = state.player.dist + 1400;
-    rival.x = 0.55;
-    rival.speed = state.player.speed;
-    for (let i = 0; i < DUEL_SECONDS / STEP; i += 1) {
-      world.step(STEP, autopilot(state));
-      if (state.raceState === 'finished') break;
-    }
-    state.banner = null;
-    return { screen: SCREEN_PLAY };
+  if (name === 'play') {
+    // v1's race shot: 1.458 s in, on the checkered line, P6, 96 km/h.
+    // The field is just ahead of the player, gaps of a second or two.
+    world.state = 'race';
+    p.z = 26;
+    p.x = 0.5;
+    p.speed = 26.7;
+    p.lap = 1;
+    p.lapStart = 0;
+    world.raceTime = 1.458;
+    const ahead = [38, 14, 67, 53, 26]; // VEGA, REYES, TANAKA, LINDQVIST, OKAFOR
+    world.ai.forEach((a, i) => {
+      a.z = 26 + ahead[i];
+      a.speed = 24;
+      a.x = (i % 2 === 0 ? -1 : 1) * 2;
+    });
+    return;
   }
-  state.raceState = 'racing';
-  state.goAt = 0;
-  for (const car of [state.player, ...state.rivals]) car.lapStart = 0;
-  const limit = name === 'end' ? END_LIMIT_SECONDS : PLAY_SECONDS;
-  for (let i = 0; i < limit / STEP; i += 1) {
-    const events = world.step(STEP, autopilot(state));
-    if (events & EVENT_FINISH) break;
-    if (name === 'play') continue;
+  if (name === 'turn') {
+    // Mid left sweeper (segment 40, lap 2), 142 km/h, VEGA just ahead.
+    world.state = 'race';
+    p.z = TRACK_LEN + 40 * SEG_LEN + 6;
+    p.x = -1.2;
+    p.speed = 39.4;
+    p.lap = 2;
+    p.lapStart = 0;
+    world.raceTime = 74.2;
+    p.lapTimes = [62.4];
+    p.bestLap = 62.4;
+    const ahead = [34, -50, -120, -180, -260]; // VEGA just ahead, rest chasing
+    world.ai.forEach((a, i) => {
+      a.z = p.z + ahead[i];
+      a.x = i === 0 ? -0.8 : (i % 2 === 0 ? -1 : 1) * 2;
+      a.speed = 38;
+      a.lap = 2;
+    });
+    return;
   }
-  state.banner = null;
-  if (name === 'end') return { screen: state.raceState === 'finished' ? SCREEN_OVER : SCREEN_PLAY };
-  return { screen: SCREEN_PLAY };
+  if (name === 'end') {
+    world.state = 'finish';
+    p.z = LAPS * TRACK_LEN;
+    p.lap = LAPS + 1;
+    p.finished = true;
+    p.finishTime = 312.75;
+    p.bestLap = 62.15;
+    p.lapTimes = [62.4, 63.1, 62.15, 62.9, 62.2];
+    world.raceTime = 312.75;
+    world.ai[0].z = LAPS * TRACK_LEN - 30;
+    world.ai[0].finished = true;
+    world.ai[0].finishTime = 314.1;
+    world.ai[0].lap = LAPS + 1;
+    world.ai[1].z = LAPS * TRACK_LEN - 70;
+    world.ai[1].finished = true;
+    world.ai[1].finishTime = 315.6;
+    world.ai[1].lap = LAPS + 1;
+    world.ai[2].z = LAPS * TRACK_LEN - 150;
+    world.ai[2].lap = LAPS;
+    world.ai[3].z = LAPS * TRACK_LEN - 220;
+    world.ai[3].lap = LAPS;
+    world.ai[4].z = LAPS * TRACK_LEN - 300;
+    world.ai[4].lap = LAPS;
+    return;
+  }
+}
+
+// Fast-forward playtest: start a fresh race and drive it with the autopilot.
+// Returns the numbers the brief asks for, so the harness can check them.
+export function playtest(track, pace) {
+  const world = createWorld(track, { livery: 0, pace: pace || 'PRO' });
+  world.state = 'race';
+  const snap = () => ({
+    lap: world.player.lap,
+    time: world.raceTime,
+    speed: world.player.speed,
+    x: world.player.x,
+    z: world.player.z,
+    finished: world.player.finished,
+    lapTimes: [...world.player.lapTimes],
+    offroadTime: world.player.offroadTime,
+  });
+  stepWorld(world, autopilotInput, 10);
+  const at10 = snap();
+  stepWorld(world, autopilotInput, 600);
+  const end = snap();
+  return { at10, end, world };
 }
