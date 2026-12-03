@@ -1,149 +1,95 @@
-// Tiny WebAudio sound: an engine hum that follows the player's speed, a
-// skid hiss while drifting, a whoosh on boost pads and a thud on impacts.
-// Everything is lazy (built on the first user gesture) and guarded, so a
-// browser without audio — or with it blocked — plays the game silently
-// instead of erroring.
+// Engine and drift sound, synthesised with WebAudio — no audio files. Everything is guarded:
+// audio only starts after a user gesture, and any failure leaves the game silent, never broken.
 
 export function createAudio() {
-  let context = null;
-  let master = null;
-  let engineOsc = null;
-  let engineOsc2 = null;
-  let engineFilter = null;
+  let ctx = null;
+  let oscA = null;
+  let oscB = null;
+  let filter = null;
   let engineGain = null;
-  let skidGain = null;
-  let skidSource = null;
+  let noiseGain = null;
   let muted = false;
-  let lastBoostAt = -10;
-  let lastThudAt = -10;
+  let started = false;
 
-  function ensure() {
-    if (context !== null) return true;
+  function start() {
+    if (started) return;
+    started = true;
     try {
-      const AudioContext = window.AudioContext ?? window.webkitAudioContext;
-      if (!AudioContext) return false;
-      context = new AudioContext();
-      master = context.createGain();
-      master.gain.value = 0.5;
-      master.connect(context.destination);
-
-      // Engine: two detuned saws through a lowpass, pitched by speed.
-      engineOsc = context.createOscillator();
-      engineOsc.type = 'sawtooth';
-      engineOsc.frequency.value = 55;
-      engineOsc2 = context.createOscillator();
-      engineOsc2.type = 'square';
-      engineOsc2.frequency.value = 110;
-      engineFilter = context.createBiquadFilter();
-      engineFilter.type = 'lowpass';
-      engineFilter.frequency.value = 620;
-      engineGain = context.createGain();
-      engineGain.gain.value = 0.0;
-      engineOsc.connect(engineFilter);
-      engineOsc2.connect(engineFilter);
-      engineFilter.connect(engineGain);
-      engineGain.connect(master);
-      engineOsc.start();
-      engineOsc2.start();
-
-      // Skid: looped filtered noise, silent until a drift starts.
-      const length = context.sampleRate;
-      const buffer = context.createBuffer(1, length, context.sampleRate);
+      const AC = window.AudioContext ?? window.webkitAudioContext;
+      if (!AC) return;
+      ctx = new AC();
+      filter = ctx.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.frequency.value = 900;
+      filter.Q.value = 2;
+      engineGain = ctx.createGain();
+      engineGain.gain.value = 0;
+      filter.connect(engineGain);
+      engineGain.connect(ctx.destination);
+      oscA = ctx.createOscillator();
+      oscA.type = 'sawtooth';
+      oscA.frequency.value = 60;
+      oscA.connect(filter);
+      oscB = ctx.createOscillator();
+      oscB.type = 'square';
+      oscB.frequency.value = 90;
+      const oscBGain = ctx.createGain();
+      oscBGain.gain.value = 0.4;
+      oscB.connect(oscBGain);
+      oscBGain.connect(filter);
+      oscA.start();
+      oscB.start();
+      // Looped noise for tyre drift.
+      const length = ctx.sampleRate * 1;
+      const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
       const data = buffer.getChannelData(0);
       for (let i = 0; i < length; i += 1) data[i] = Math.random() * 2 - 1;
-      skidSource = context.createBufferSource();
-      skidSource.buffer = buffer;
-      skidSource.loop = true;
-      const skidFilter = context.createBiquadFilter();
-      skidFilter.type = 'bandpass';
-      skidFilter.frequency.value = 900;
-      skidFilter.Q.value = 0.8;
-      skidGain = context.createGain();
-      skidGain.gain.value = 0;
-      skidSource.connect(skidFilter);
-      skidFilter.connect(skidGain);
-      skidGain.connect(master);
-      skidSource.start();
-      return true;
+      const noise = ctx.createBufferSource();
+      noise.buffer = buffer;
+      noise.loop = true;
+      const noiseFilter = ctx.createBiquadFilter();
+      noiseFilter.type = 'bandpass';
+      noiseFilter.frequency.value = 1100;
+      noiseGain = ctx.createGain();
+      noiseGain.gain.value = 0;
+      noise.connect(noiseFilter);
+      noiseFilter.connect(noiseGain);
+      noiseGain.connect(ctx.destination);
+      noise.start();
     } catch {
-      context = null;
-      return false;
+      ctx = null;
     }
   }
 
-  function resume() {
-    if (context !== null && context.state === 'suspended') {
-      context.resume().catch(() => {});
-    }
-  }
-
-  /** Short filtered noise burst: the whoosh (rising) and the thud (falling). */
-  function burst(when, duration, fromFreq, toFreq, peak) {
-    if (context === null || muted) return;
+  /** speedRatio 0..1, drifting true while the handbrake is held, active while racing. */
+  function update(speedRatio, drifting, active) {
+    if (!ctx || muted) return;
     try {
-      const length = Math.floor(context.sampleRate * duration);
-      const buffer = context.createBuffer(1, length, context.sampleRate);
-      const data = buffer.getChannelData(0);
-      for (let i = 0; i < length; i += 1) data[i] = (Math.random() * 2 - 1) * (1 - i / length);
-      const source = context.createBufferSource();
-      source.buffer = buffer;
-      const filter = context.createBiquadFilter();
-      filter.type = 'bandpass';
-      filter.frequency.setValueAtTime(fromFreq, when);
-      filter.frequency.exponentialRampToValueAtTime(Math.max(40, toFreq), when + duration);
-      const gain = context.createGain();
-      gain.gain.setValueAtTime(peak, when);
-      gain.gain.exponentialRampToValueAtTime(0.001, when + duration);
-      source.connect(filter);
-      filter.connect(gain);
-      gain.connect(master);
-      source.start(when);
-      source.stop(when + duration);
+      if (ctx.state === 'suspended') void ctx.resume();
+      const t = ctx.currentTime;
+      const freq = 55 + speedRatio * 175;
+      oscA.frequency.setTargetAtTime(freq, t, 0.06);
+      oscB.frequency.setTargetAtTime(freq * 1.5, t, 0.06);
+      filter.frequency.setTargetAtTime(500 + speedRatio * 1600, t, 0.08);
+      engineGain.gain.setTargetAtTime(active ? 0.045 + speedRatio * 0.05 : 0, t, 0.1);
+      noiseGain.gain.setTargetAtTime(drifting && active ? 0.05 : 0, t, 0.08);
     } catch {
-      // A burst that cannot play is a silent one; the race goes on.
+      // Silence is always an acceptable fallback.
     }
   }
 
-  return {
-    /** Call from any user gesture: builds the graph and resumes it. */
-    unlock() {
-      if (ensure()) resume();
-    },
-    /** Engine pitch and skid level follow the player's speed and drift. */
-    update(speed, maxSpeed, isDrifting, racing) {
-      if (context === null || muted) return;
+  function toggleMute() {
+    muted = !muted;
+    if (ctx && engineGain) {
       try {
-        const now = context.currentTime;
-        const ratio = Math.max(0, Math.min(1, speed / maxSpeed));
-        const target = racing ? 0.05 + ratio * 0.1 : 0.0;
-        engineGain.gain.setTargetAtTime(target, now, 0.08);
-        engineOsc.frequency.setTargetAtTime(52 + ratio * 165, now, 0.06);
-        engineOsc2.frequency.setTargetAtTime(104 + ratio * 330, now, 0.06);
-        engineFilter.frequency.setTargetAtTime(420 + ratio * 1500, now, 0.1);
-        skidGain.gain.setTargetAtTime(isDrifting && racing ? 0.12 : 0, now, 0.05);
+        engineGain.gain.setTargetAtTime(0, ctx.currentTime, 0.05);
+        noiseGain.gain.setTargetAtTime(0, ctx.currentTime, 0.05);
       } catch {
-        // Audio updates never stop the game.
+        // Ignore.
       }
-    },
-    boost(nowSeconds) {
-      if (context === null || muted) return;
-      if (nowSeconds - lastBoostAt < 0.5) return;
-      lastBoostAt = nowSeconds;
-      burst(context.currentTime, 0.45, 500, 3200, 0.35);
-    },
-    thud(nowSeconds, strength) {
-      if (context === null || muted) return;
-      if (nowSeconds - lastThudAt < 0.15) return;
-      lastThudAt = nowSeconds;
-      burst(context.currentTime, 0.16, 300, 70, Math.min(0.5, 0.15 + strength * 0.3));
-    },
-    toggleMute() {
-      muted = !muted;
-      if (master !== null) master.gain.value = muted ? 0 : 0.5;
-      return muted;
-    },
-    isMuted() {
-      return muted;
-    },
-  };
+    }
+    return muted;
+  }
+
+  return { start, update, toggleMute, isMuted: () => muted };
 }
