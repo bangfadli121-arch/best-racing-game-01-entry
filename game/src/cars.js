@@ -1,233 +1,221 @@
-// The cars: one player car and five AI rivals, all on the same physics.
-// A car keeps a velocity vector split into forward speed and sideways slide:
-// steering turns the nose, grip bleeds the slide away, and holding Space
-// drops the grip so the tail steps out — a drift — leaving skid marks behind.
-// AI rivals steer at a point up the centreline and brake for the turn they
-// can see coming; rubber banding keeps them honest against the player.
+// The rear-view race car, drawn once here and used for the player and every rival (same
+// function, different colour and number). Proportions are the point: about 2x wider than
+// tall, so the car reads as a car at any size and never as a giant block or a plain box.
+// Everything is Canvas 2D, no assets: glossy paint, rear window, a spoiler that sits on two
+// visible struts (never a floating bar), full-width taillight bar with glow, diffuser, twin
+// exhausts, mirrors, wheels with rims, number roundel and centre stripe.
 
-import { PLAYER, RUBBER, TRACK } from './config.js';
-import { nearestSeg, lateralAt, pointAhead, padAt, turnAhead } from './track.js';
-
-export const EVENT_BOOST = 1;
-export const EVENT_SCRAPE = 2;
-export const EVENT_HIT = 4;
-
-/** Car body: 34 long, 18 wide — small against a 68-wide ribbon of asphalt. */
-export const CAR_LENGTH = 34;
-export const CAR_WIDTH = 18;
-export const CAR_RADIUS = 13;
-
-export function angleDiff(from, to) {
-  const d = to - from;
-  return Math.atan2(Math.sin(d), Math.cos(d));
+function hexToRgb(hex) {
+  const n = Number.parseInt(hex.slice(1), 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
 }
 
-function clamp(value, min, max) {
-  return value < min ? min : value > max ? max : value;
+function shade(hex, factor) {
+  const [r, g, b] = hexToRgb(hex);
+  const f = (v) => Math.max(0, Math.min(255, Math.round(v * factor)));
+  return `rgb(${f(r)}, ${f(g)}, ${f(b)})`;
 }
 
-export function createCar(index, driver, track, isPlayer) {
-  const slot = track.grid[index];
-  const p = track.points[slot.seg];
-  const x = p.x + -p.ty * slot.lateral;
-  const y = p.y + p.tx * slot.lateral;
-  return {
-    index,
-    name: driver.name,
-    color: driver.color,
-    accent: driver.accent,
-    isPlayer,
-    maxSpeed: driver.maxSpeed,
-    accel: driver.accel,
-    grip: driver.grip,
-    lookahead: driver.lookahead,
-    x,
-    y,
-    angle: Math.atan2(p.ty, p.tx),
-    vx: 0,
-    vy: 0,
-    speed: 0,
-    seg: slot.seg,
-    lateral: slot.lateral,
-    lap: 1,
-    progress: slot.seg - track.count,
-    gates: 0,
-    lapStart: 0,
-    lapTimes: [],
-    bestLap: 0,
-    finishTime: 0,
-    finishProgress: 0,
-    finished: false,
-    boostTimer: 0,
-    drifting: false,
-    offTrack: false,
-    stuckTime: 0,
-    avoidSide: index % 2 === 0 ? 1 : -1,
-    raceTime: 0,
-  };
+function rgba(hex, alpha) {
+  const [r, g, b] = hexToRgb(hex);
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
+function roundRect(ctx, x, y, w, h, r) {
+  const rr = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + rr, y);
+  ctx.arcTo(x + w, y, x + w, y + h, rr);
+  ctx.arcTo(x + w, y + h, x, y + h, rr);
+  ctx.arcTo(x, y + h, x, y, rr);
+  ctx.arcTo(x, y, x + w, y, rr);
+  ctx.closePath();
 }
 
 /**
- * One physics step for one car. `drive` is { throttle (-1..1), steer (-1..1),
- * drift (bool) }. `fx` is the effects sink the world owns (skid/smoke/spark).
- * Returns event flags for the caller (boost, scrape).
+ * Draw the car with its shadow's bottom at (cx, bottomY) and width `w` pixels. The drawing
+ * spans local y -2.4 (wing tip) to ~47 (body bottom), so the origin sits 0.47*w above the
+ * bottom: the whole car lands above bottomY and nothing is cut off by the frame edge.
+ * `opts`: tilt (radians, leans into a drift), brake (taillights flare), alpha.
  */
-export function stepCar(car, drive, dt, track, fx) {
-  let events = 0;
-  const fxDir = Math.cos(car.angle);
-  const fyDir = Math.sin(car.angle);
-  const rxDir = -Math.sin(car.angle);
-  const ryDir = Math.cos(car.angle);
+export function drawCar(ctx, cx, bottomY, w, color, number, opts = {}) {
+  const tilt = opts.tilt ?? 0;
+  const brake = opts.brake ?? false;
+  const alpha = opts.alpha ?? 1;
+  ctx.save();
+  // cx is the car's centre: the drawing spans local x 0..100, so shift left by half.
+  ctx.translate(cx - w / 2, bottomY - w * 0.47);
+  if (tilt !== 0) ctx.rotate(tilt);
+  ctx.scale(w / 100, w / 100);
+  ctx.globalAlpha = alpha;
 
-  // Split velocity into forward speed and sideways slide.
-  let vf = car.vx * fxDir + car.vy * fyDir;
-  let vl = car.vx * rxDir + car.vy * ryDir;
+  // Soft shadow under the car.
+  ctx.fillStyle = 'rgba(5, 2, 12, 0.42)';
+  ctx.beginPath();
+  ctx.ellipse(50, 46.5, 50, 3.2, 0, 0, Math.PI * 2);
+  ctx.fill();
 
-  const boosting = car.boostTimer > 0;
-  if (car.boostTimer > 0) car.boostTimer -= dt;
-
-  // Throttle, brake and reverse.
-  if (drive.throttle > 0) {
-    const top = boosting ? PLAYER.boostMaxSpeed : car.maxSpeed;
-    const push = boosting ? PLAYER.boostAccel : car.accel;
-    if (vf < top) vf += push * drive.throttle * dt;
-  } else if (drive.throttle < 0) {
-    if (vf > 25) vf -= PLAYER.brake * dt;
-    else vf = Math.max(-85, vf + PLAYER.reverseAccel * dt);
+  // Wheels: dark tyres with a rim ring, peeking out at both sides.
+  for (const wx of [8, 92]) {
+    ctx.fillStyle = '#0b0b12';
+    roundRect(ctx, wx - 5.5, 29, 11, 17, 2.5);
+    ctx.fill();
+    ctx.fillStyle = '#3a3f4d';
+    ctx.beginPath();
+    ctx.arc(wx, 37.5, 4.4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#c8ccd8';
+    ctx.beginPath();
+    ctx.arc(wx, 37.5, 1.8, 0, Math.PI * 2);
+    ctx.fill();
   }
 
-  // Steering: no turn at a standstill, stronger with speed, sharper in a drift.
-  const speedFactor = clamp(vf / 130, -1, 1);
-  const wantDrift = drive.drift && vf > PLAYER.driftMinSpeed && drive.steer !== 0;
-  car.drifting = wantDrift;
-  const turnRate = drive.steer * PLAYER.steerRate * speedFactor * (wantDrift ? 1.5 : 1);
-  car.angle += turnRate * dt;
+  // Centre stripe, laid down before the lights and roundel cross it.
+  ctx.fillStyle = rgba('#ffffff', 0.92);
+  ctx.fillRect(47.2, 8, 5.6, 36);
 
-  // Grip: the slide decays fast on asphalt, slowly in a drift, slower still
-  // in the rough. A drift also scrubs a little forward speed.
-  const grip = car.offTrack ? PLAYER.gripRough : wantDrift ? PLAYER.gripDrift : car.grip;
-  vl *= Math.exp(-grip * dt);
-  if (wantDrift) vf *= 1 - 0.12 * dt;
+  // Main body: a wide rear deck, glossy gradient, lighter at the top edge.
+  const bodyGrad = ctx.createLinearGradient(0, 14, 0, 45);
+  bodyGrad.addColorStop(0, shade(color, 1.28));
+  bodyGrad.addColorStop(0.45, color);
+  bodyGrad.addColorStop(1, shade(color, 0.55));
+  ctx.beginPath();
+  ctx.moveTo(11, 17);
+  ctx.lineTo(89, 17);
+  ctx.lineTo(96, 30);
+  ctx.lineTo(96, 41);
+  ctx.quadraticCurveTo(96, 45, 91, 45);
+  ctx.lineTo(9, 45);
+  ctx.quadraticCurveTo(4, 45, 4, 41);
+  ctx.lineTo(4, 30);
+  ctx.closePath();
+  ctx.fillStyle = bodyGrad;
+  ctx.fill();
+  // Gloss highlight sweeping across the deck.
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.16)';
+  ctx.beginPath();
+  ctx.moveTo(12, 18);
+  ctx.lineTo(88, 18);
+  ctx.lineTo(84, 24);
+  ctx.lineTo(16, 24);
+  ctx.closePath();
+  ctx.fill();
 
-  // Rolling drag, and the rough's speed cap.
-  vf *= 1 - 0.22 * dt;
-  if (car.offTrack) vf = Math.min(vf, car.maxSpeed * PLAYER.roughSpeed);
+  // Rear window: dark glass with a pale sky reflection.
+  const glassGrad = ctx.createLinearGradient(0, 8, 0, 20);
+  glassGrad.addColorStop(0, '#1c2340');
+  glassGrad.addColorStop(1, '#0a0d1d');
+  ctx.beginPath();
+  ctx.moveTo(27, 8);
+  ctx.lineTo(73, 8);
+  ctx.lineTo(78, 19);
+  ctx.lineTo(22, 19);
+  ctx.closePath();
+  ctx.fillStyle = glassGrad;
+  ctx.fill();
+  ctx.fillStyle = 'rgba(255, 233, 163, 0.28)';
+  ctx.beginPath();
+  ctx.moveTo(30, 9);
+  ctx.lineTo(44, 9);
+  ctx.lineTo(36, 18);
+  ctx.lineTo(26, 18);
+  ctx.closePath();
+  ctx.fill();
 
-  // Rebuild the velocity vector from the (possibly turned) heading.
-  const nxDir = Math.cos(car.angle);
-  const nyDir = Math.sin(car.angle);
-  const nrx = -Math.sin(car.angle);
-  const nry = Math.cos(car.angle);
-  car.vx = nxDir * vf + nrx * vl;
-  car.vy = nyDir * vf + nry * vl;
-  car.speed = Math.hypot(car.vx, car.vy);
-  car.x += car.vx * dt;
-  car.y += car.vy * dt;
+  // Roof edge above the window.
+  ctx.fillStyle = shade(color, 1.12);
+  roundRect(ctx, 31, 4.5, 38, 4, 2);
+  ctx.fill();
 
-  // Where am I on the circuit, and am I on the asphalt?
-  const near = nearestSeg(track, car.x, car.y, car.seg);
-  car.seg = near.seg;
-  car.lateral = lateralAt(track, near.seg, car.x, car.y);
-  car.offTrack = near.dist > TRACK.halfWidth + 6;
-
-  // The wall: push the car back onto the ribbon, kill the outward slide,
-  // scrub speed and throw sparks.
-  const wallAt = TRACK.halfWidth + TRACK.wallGive;
-  if (near.dist > wallAt) {
-    const p = track.points[near.seg];
-    let ox = car.x - p.x;
-    let oy = car.y - p.y;
-    const len = Math.hypot(ox, oy) || 1;
-    ox /= len;
-    oy /= len;
-    car.x = p.x + ox * wallAt;
-    car.y = p.y + oy * wallAt;
-    const outward = car.vx * ox + car.vy * oy;
-    if (outward > 0) {
-      car.vx -= ox * outward * 1.4;
-      car.vy -= oy * outward * 1.4;
-    }
-    car.speed *= 0.82;
-    events |= EVENT_SCRAPE;
-    if (fx) fx.spark(car.x + ox * 8, car.y + oy * 8);
+  // Mirrors: a stalk and a pod at each side of the window.
+  for (const side of [-1, 1]) {
+    const mx = side < 0 ? 2.5 : 97.5;
+    ctx.fillStyle = shade(color, 0.7);
+    ctx.fillRect(side < 0 ? 9 : 88, 13.5, 3.5, 1.6);
+    ctx.fillStyle = shade(color, 0.9);
+    roundRect(ctx, mx - 3.4, 11.5, 6.8, 4.6, 2);
+    ctx.fill();
+    ctx.fillStyle = '#dfe6f2';
+    ctx.fillRect(mx - 2.2, 12.6, 4.4, 1.2);
   }
 
-  // Boost pads: crossing one lights the push, with a whoosh.
-  if (car.boostTimer <= 0 && padAt(track, car.seg) !== null && Math.abs(car.lateral) < TRACK.halfWidth) {
-    car.boostTimer = PLAYER.boostTime;
-    events |= EVENT_BOOST;
+  // Spoiler struts FIRST (they sit behind the wing, in front of the window top), then the
+  // wing itself: two dark uprights that visibly bolt the wing to the decklid.
+  ctx.fillStyle = '#14101f';
+  ctx.fillRect(22.5, 2.5, 3.6, 12);
+  ctx.fillRect(73.9, 2.5, 3.6, 12);
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.25)';
+  ctx.fillRect(22.5, 2.5, 1.2, 12);
+  ctx.fillRect(73.9, 2.5, 1.2, 12);
+  // Wing: a dark blade with a coloured top edge and pale endplates.
+  const wingGrad = ctx.createLinearGradient(0, -1, 0, 5);
+  wingGrad.addColorStop(0, shade(color, 1.15));
+  wingGrad.addColorStop(1, '#171226');
+  ctx.fillStyle = wingGrad;
+  roundRect(ctx, 1.5, -1, 97, 5.5, 2.2);
+  ctx.fill();
+  for (const ex of [0.4, 96.4]) {
+    ctx.fillStyle = '#f5efdf';
+    roundRect(ctx, ex, -2.4, 3.2, 9.4, 1.4);
+    ctx.fill();
+    ctx.fillStyle = color;
+    ctx.fillRect(ex + 0.9, -1.4, 1.4, 7.4);
   }
 
-  // Drift marks and smoke from the rear wheels.
-  if (wantDrift && fx) {
-    const bx = car.x - nxDir * 12;
-    const by = car.y - nyDir * 12;
-    fx.skid(bx - nrx * 7, by - nry * 7, bx - nrx * 7 - car.vx * dt, by - nry * 7 - car.vy * dt);
-    fx.skid(bx + nrx * 7, by + nry * 7, bx + nrx * 7 - car.vx * dt, by + nry * 7 - car.vy * dt);
-    fx.smoke(bx, by);
-  } else if (car.offTrack && car.speed > 60 && fx) {
-    fx.smoke(car.x, car.y);
+  // Taillight bar: full width, red, glowing (brighter under braking).
+  ctx.save();
+  ctx.shadowColor = brake ? '#ff2e3d' : '#ff4757';
+  ctx.shadowBlur = brake ? 7 : 3.5;
+  const lightGrad = ctx.createLinearGradient(0, 0, 100, 0);
+  lightGrad.addColorStop(0, '#ff5a3d');
+  lightGrad.addColorStop(0.5, brake ? '#ff2233' : '#ff2e4d');
+  lightGrad.addColorStop(1, '#ff5a3d');
+  ctx.fillStyle = lightGrad;
+  roundRect(ctx, 9, 22.5, 82, 4.6, 2.3);
+  ctx.fill();
+  ctx.restore();
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.75)';
+  ctx.fillRect(12, 23.6, 76, 1);
+  // Small round lamps under the bar.
+  for (const lx of [16, 84]) {
+    ctx.fillStyle = '#ffe9a3';
+    ctx.beginPath();
+    ctx.arc(lx, 30.5, 1.7, 0, Math.PI * 2);
+    ctx.fill();
   }
 
-  // Stuck (wedged against a wall, spun around): respawn on the centreline.
-  if (car.speed < 8 && drive.throttle !== 0) car.stuckTime += dt;
-  else car.stuckTime = 0;
-  if (car.stuckTime > 3) {
-    const p = track.points[car.seg];
-    car.x = p.x;
-    car.y = p.y;
-    car.angle = Math.atan2(p.ty, p.tx);
-    car.vx = 0;
-    car.vy = 0;
-    car.speed = 0;
-    car.stuckTime = 0;
+  // Number roundel on the decklid.
+  ctx.fillStyle = '#f5efdf';
+  ctx.beginPath();
+  ctx.arc(50, 34.5, 6.4, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(10, 6, 20, 0.55)';
+  ctx.lineWidth = 0.8;
+  ctx.stroke();
+  ctx.fillStyle = '#14101f';
+  ctx.font = 'bold 8px "Arial Black", Impact, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(String(number), 50, 34.8);
+
+  // Diffuser: dark vented panel with vertical slats.
+  ctx.fillStyle = '#0d0a18';
+  roundRect(ctx, 33, 39.5, 34, 5.4, 1.6);
+  ctx.fill();
+  ctx.fillStyle = 'rgba(245, 239, 223, 0.35)';
+  for (let i = 0; i < 5; i += 1) ctx.fillRect(36.5 + i * 6.4, 40.4, 1.4, 3.6);
+
+  // Twin exhausts flanking the diffuser.
+  for (const ex of [26.5, 73.5]) {
+    ctx.fillStyle = '#c8ccd8';
+    ctx.beginPath();
+    ctx.arc(ex, 42, 2.9, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#0a0a10';
+    ctx.beginPath();
+    ctx.arc(ex, 42, 1.7, 0, Math.PI * 2);
+    ctx.fill();
   }
 
-  return events;
-}
-
-/**
- * The AI's drive for this step: steer at a lookahead point on the racing
- * line, brake for the corner it can see coming, and let rubber banding pull
- * its target speed toward the player's progress. `others` are the other cars,
- * for a nudge around a slower car ahead.
- */
-export function aiDrive(car, track, playerProgress, others) {
-  const look = car.lookahead + car.speed * 0.32;
-  let target = pointAhead(track, car.seg, Math.max(6, Math.round(look / 4.2)));
-
-  // Nudge around a car directly ahead instead of ramming it.
-  for (const other of others) {
-    if (other === car) continue;
-    const dx = other.x - car.x;
-    const dy = other.y - car.y;
-    const forward = dx * Math.cos(car.angle) + dy * Math.sin(car.angle);
-    const side = dx * -Math.sin(car.angle) + dy * Math.cos(car.angle);
-    if (forward > 0 && forward < 52 && Math.abs(side) < 24) {
-      const p = track.points[car.seg];
-      target = {
-        x: target.x + -p.ty * 22 * car.avoidSide,
-        y: target.y + p.tx * 22 * car.avoidSide,
-      };
-      break;
-    }
-  }
-
-  const want = Math.atan2(target.y - car.y, target.x - car.x);
-  const steer = clamp(angleDiff(car.angle, want) * 2.4, -1, 1);
-
-  // Brake for the corner ahead, then rubber-band the target speed.
-  const turn = Math.abs(turnAhead(track, car.seg, 70));
-  let targetSpeed = car.maxSpeed;
-  if (turn > 0.45) targetSpeed *= 0.86;
-  if (turn > 0.85) targetSpeed *= 0.74;
-  const gap = playerProgress - car.progress;
-  targetSpeed += clamp(gap * RUBBER.perPixel, -RUBBER.maxSlow, RUBBER.maxPush);
-
-  let throttle = 1;
-  if (car.speed > targetSpeed + 45) throttle = turn > 0.45 ? -0.6 : 0;
-  else if (car.speed > targetSpeed) throttle = 0;
-
-  const drift = turn > 0.6 && car.speed > 170 && Math.abs(steer) > 0.5;
-  return { throttle, steer, drift };
+  ctx.restore();
 }
