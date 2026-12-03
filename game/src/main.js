@@ -1,34 +1,41 @@
-// Boot and the one loop: input is read every frame, the world advances in
-// fixed 1/60 s steps (several in a slow frame, none in a fast one), and the
-// renderer paints what is there. The game moves between five screens: title,
-// countdown, race, paused and finish.
+// Boot and the one loop: input is read every frame, the world advances in fixed 1/60 s steps
+// (several in a slow frame, none in a fast one), and the renderer paints what is there. The
+// game moves between four screens: title, play, paused and race over, with a 3-2-1 countdown
+// between the menu and the green light.
 //
-// ?seed=N fixes the trackside decoration and the race. ?shot=start|race|duel|
-// finish (with &seed=N) stages that scene instead of running the loop, paints
-// it twice and sets window.__shotReady for a screenshot.
+// ?seed=N fixes the track and the field. ?shot=start|play|duel|end (with &seed=N) stages
+// that scene instead of running the loop, paints it twice and sets window.__shotReady for a
+// screenshot. ?autodrive=1 plays the race with the autopilot (for headless playtests).
 
-import { BEST_KEY, STEP } from './config.js';
+import { BEST_KEY, CAMERAS, LIVERIES, PACE, STEP } from './config.js';
 import { createRandom } from './random.js';
-import { createWorld, EVENT_FINISH, EVENT_LAP, PHASE_COUNTDOWN, PHASE_FINISH, PHASE_RACE } from './world.js';
-import { EVENT_BOOST, EVENT_HIT, EVENT_SCRAPE } from './cars.js';
-import { ACTION_CONFIRM, ACTION_MUTE, ACTION_PAUSE, ACTION_RESTART, createInput } from './input.js';
-import { createAudio } from './audio.js';
-import { createRenderer, SCREEN_COUNTDOWN, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
-import { stageShot } from './shots.js';
+import { buildTrack } from './track.js';
+import { createWorld, EVENT_FINISH, EVENT_GO, EVENT_LAP } from './world.js';
+import { ACTION_CAMERA, ACTION_CONFIRM, ACTION_PAUSE, ACTION_RESET, ACTION_SOUND, createInput } from './input.js';
+import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
+import { autopilot, stageShot } from './shots.js';
 
-/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped, not replayed. */
+/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped. */
 const MAX_FRAME = 0.25;
 
 const params = new URLSearchParams(window.location.search);
 const shot = params.get('shot');
+const autodrive = params.get('autodrive') === '1';
 const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
+const seed = Number.isInteger(seedParam) ? seedParam : 20261203;
 
 const canvas = document.getElementById('game');
 const status = document.getElementById('status');
-const world = createWorld(createRandom(seed));
-const renderer = createRenderer(canvas);
-const audio = createAudio();
+const track = buildTrack(createRandom(seed));
+const world = createWorld(createRandom(seed + 101), track, { pace: 'pro', livery: LIVERIES[0], number: 7 });
+const renderer = createRenderer(canvas, createRandom(seed + 202));
+
+let audioModule = null;
+import('./audio.js').then((mod) => {
+  audioModule = mod.createAudio();
+}).catch(() => {
+  audioModule = null;
+});
 
 function readBest() {
   try {
@@ -42,15 +49,25 @@ function saveBest(value) {
   try {
     window.localStorage.setItem(BEST_KEY, String(value));
   } catch {
-    // Storage can be off (private windows): the best time then lasts this visit only.
+    // Storage can be off (private windows): the best lap then lasts this visit only.
   }
 }
+
+// Menu choices, kept in one place so the renderer and the race agree.
+const ui = {
+  liveryIndex: 0,
+  number: 7,
+  pace: 'pro',
+  camera: 0,
+  muted: false,
+  best: readBest(),
+};
 
 function runShot(name) {
   const scene = stageShot(name, world);
   let painted = 0;
   function paint() {
-    renderer.draw(world.state, scene.screen, scene.best);
+    renderer.draw(world.state, scene.screen, ui, 0);
     painted += 1;
     if (painted < 2) requestAnimationFrame(paint);
     else window.__shotReady = true;
@@ -61,109 +78,153 @@ function runShot(name) {
 function runGame() {
   const input = createInput(canvas);
   let screen = SCREEN_TITLE;
-  let best = readBest();
+  let best = ui.best;
   let accumulator = 0;
   let last = performance.now();
+  let attractTime = 0;
 
-  // Screen readers (and anyone watching the page's text) hear the screen changes and each lap.
+  // Screen readers (and anyone watching the page's text) hear the screen changes.
   function announce(message) {
     status.textContent = message;
   }
 
+  function applyMenuToWorld() {
+    world.setOptions({ pace: ui.pace, livery: LIVERIES[ui.liveryIndex], number: ui.number });
+    world.reset();
+  }
+
   function startRace() {
-    audio.unlock();
-    world.startCountdown();
+    applyMenuToWorld();
     accumulator = 0;
-    screen = SCREEN_COUNTDOWN;
-    announce('Lights out in 3, 2, 1.');
+    screen = SCREEN_PLAY;
+    announce('Race starting. Three, two, one, go.');
+    if (audioModule) audioModule.start();
   }
 
   function endRace() {
     screen = SCREEN_OVER;
-    const totalMs = Math.round(world.state.player.finishTime * 1000);
-    if (best === 0 || totalMs < best) {
-      best = totalMs;
+    const lapMs = world.state.bestLap === null ? 0 : Math.round(world.state.bestLap * 1000);
+    if (lapMs > 0 && (best === 0 || lapMs < best)) {
+      best = lapMs;
+      ui.best = best;
       saveBest(best);
     }
-    const place = world.state.player.position;
-    announce(place === 1 ? `You win the Emberline GP in ${totalMs / 1000} seconds.` : `Finished P${place}. Total ${totalMs / 1000} seconds. Best ${best / 1000}.`);
+    announce(`Race over. You finished P${world.positionOf(world.state.player)} of 6.`);
+  }
+
+  function handleClick(click) {
+    if (!click) return;
+    const zones = renderer.getHitZones();
+    for (const zone of zones) {
+      if (click.x >= zone.x && click.x <= zone.x + zone.w && click.y >= zone.y && click.y <= zone.y + zone.h) {
+        const [kind, arg] = zone.id.split(':');
+        if (kind === 'livery') {
+          ui.liveryIndex = Number(arg);
+          world.state.player.color = LIVERIES[ui.liveryIndex];
+        } else if (kind === 'num-down') ui.number = ui.number <= 1 ? 99 : ui.number - 1;
+        else if (kind === 'num-up') ui.number = ui.number >= 99 ? 1 : ui.number + 1;
+        else if (kind === 'pace') ui.pace = arg;
+        else if (kind === 'start') startRace();
+        else if (kind === 'sound') {
+          ui.muted = audioModule ? audioModule.toggleMute() : !ui.muted;
+        } else if (kind === 'pause' && screen === SCREEN_PLAY) screen = SCREEN_PAUSED;
+        return;
+      }
+    }
+    // A click anywhere on the title screen that is not a button starts the race too.
+    if (screen === SCREEN_TITLE) startRace();
   }
 
   function handleActions() {
     const actions = input.takeActions();
-    if (actions & ACTION_MUTE) {
-      const muted = audio.toggleMute();
-      announce(muted ? 'Sound off.' : 'Sound on.');
+    const click = input.takeClick();
+    if (click) handleClick(click);
+    if (actions & ACTION_SOUND) {
+      ui.muted = audioModule ? audioModule.toggleMute() : !ui.muted;
     }
-    if (actions & ACTION_RESTART && (screen === SCREEN_PLAY || screen === SCREEN_OVER || screen === SCREEN_PAUSED || screen === SCREEN_COUNTDOWN)) {
+    if (actions & ACTION_CAMERA) {
+      ui.camera = (ui.camera + 1) % CAMERAS.length;
+    }
+    if (actions & ACTION_RESET && screen === SCREEN_PLAY) {
+      world.state.player.x = 0;
+      world.state.player.speed = 0;
+    }
+    if (actions & ACTION_CONFIRM && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) {
       startRace();
-      return;
-    }
-    if (actions & ACTION_CONFIRM && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) startRace();
-    else if (actions & ACTION_PAUSE && (screen === SCREEN_PLAY || screen === SCREEN_COUNTDOWN)) {
+    } else if (actions & ACTION_PAUSE && screen === SCREEN_PLAY) {
       screen = SCREEN_PAUSED;
       announce('Paused.');
     } else if (actions & (ACTION_PAUSE | ACTION_CONFIRM) && screen === SCREEN_PAUSED) {
       screen = SCREEN_PLAY;
-      announce('Racing.');
+      announce('Playing.');
     }
   }
 
   function step() {
-    const drive = {
-      throttle: input.throttle(),
-      steer: input.steer(),
-      drift: input.drifting(),
-    };
-    const events = world.step(STEP, drive);
-    if (world.state.phase === PHASE_RACE && screen === SCREEN_COUNTDOWN) screen = SCREEN_PLAY;
-    if (events & EVENT_BOOST) audio.boost(world.state.raceTime);
-    if (events & EVENT_SCRAPE) audio.thud(world.state.raceTime, 0.4);
-    if (events & EVENT_HIT) audio.thud(world.state.raceTime, 0.8);
-    if (events & EVENT_LAP) {
-      const player = world.state.player;
-      announce(`Lap ${Math.min(player.lap, 5)} of 5.`);
+    const state = world.state;
+    if (screen === SCREEN_TITLE) {
+      // Attract mode: the race runs itself behind the menu.
+      attractTime += STEP;
+      if (state.raceState !== 'racing') {
+        state.raceState = 'racing';
+        state.goAt = state.time;
+        for (const car of [state.player, ...state.rivals]) car.lapStart = state.time;
+      }
+      world.step(STEP, autopilot(state));
+      state.banner = null;
+      return;
     }
+    if (screen === SCREEN_PAUSED || screen === SCREEN_OVER) return;
+    const drive = autodrive
+      ? autopilot(state)
+      : {
+          steer: input.steer(),
+          accel: input.accel() || input.drift(),
+          brake: input.brake(),
+          drift: input.drift(),
+        };
+    state.braking = drive.brake;
+    state.player.steerVisual = drive.steer;
+    const events = world.step(STEP, drive);
+    if (events & EVENT_GO) announce('Go!');
+    if (events & EVENT_LAP) announce(`Lap ${state.player.laps + 1} of 5.`);
     if (events & EVENT_FINISH) endRace();
-    const player = world.state.player;
-    audio.update(player.speed, 430, player.drifting, screen === SCREEN_PLAY || screen === SCREEN_COUNTDOWN);
   }
 
   function frame(now) {
     requestAnimationFrame(frame);
-    accumulator += Math.min((now - last) / 1000, MAX_FRAME);
+    const dt = Math.min((now - last) / 1000, MAX_FRAME);
     last = now;
     handleActions();
-    if (screen === SCREEN_TITLE || screen === SCREEN_COUNTDOWN || screen === SCREEN_PLAY) {
-      while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_COUNTDOWN || screen === SCREEN_PLAY)) {
+    if (screen === SCREEN_TITLE || screen === SCREEN_PLAY) {
+      accumulator += dt;
+      while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_PLAY)) {
         step();
         accumulator -= STEP;
       }
     } else {
       accumulator = 0;
     }
-    if (screen === SCREEN_OVER && world.state.phase === PHASE_FINISH) {
-      // The field keeps finishing behind the results panel.
-      while (accumulator >= STEP) {
-        world.step(STEP, { throttle: 0, steer: 0, drift: false });
-        accumulator -= STEP;
-      }
-      accumulator = 0;
+    const state = world.state;
+    renderer.draw(state, screen, ui, dt);
+    if (audioModule) {
+      const racing = screen === SCREEN_PLAY && state.raceState === 'racing';
+      audioModule.update(state.player.speed / 300, state.player.drift > 0.4, racing);
     }
-    renderer.draw(world.state, screen, best);
   }
 
-  // Leaving the tab pauses a running race rather than letting rivals disappear unseen.
+  // Leaving the tab pauses a running game rather than letting the race run unseen.
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden && (screen === SCREEN_PLAY || screen === SCREEN_COUNTDOWN)) {
+    if (document.hidden && screen === SCREEN_PLAY) {
       screen = SCREEN_PAUSED;
       announce('Paused.');
     }
   });
 
-  // A handle for scripted playtests: the race state, the world and the input.
-  window.__emberline = { world, state: world.state, input };
-  announce('Emberline GP. Press Enter or click to race.');
+  // For headless playtests: the live state, readable from the console.
+  window.__emberline = { world, ui, get screen() { return screen; } };
+
+  announce('Emberline GP. Press Enter or click Start Race.');
   requestAnimationFrame(frame);
 }
 
