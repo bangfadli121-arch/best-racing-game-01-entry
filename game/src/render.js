@@ -1,795 +1,796 @@
-// Drawing only: the world's state and the current screen in, pixels out. The 1280x720
-// playfield is scaled to fit the window and centred, the margin filled with the backdrop
-// colour. The road is drawn the classic pseudo-3D way: segments projected from the camera
-// behind the player, far to near, with the curve accumulated as the loop walks forward.
-// Sky, sun, mountains, sea, palms, billboards and the start gantry are all procedural.
+// The look of Sunset Circuit: a pseudo-3D road drawn segment by segment
+// over a warm desert, with a striped retro sun, purple ridges and the v1
+// HUD — position panel, glowing minimap, standings and a round speedometer.
 
-import { CAMERA_DEPTH, CAMERAS, DRAW_DISTANCE, FIELD, FONT, DISPLAY_FONT, LIVERIES, PALETTE, PLAYER, RACE, ROAD_WIDTH, SEG_LEN } from './config.js';
-import { drawCar } from './cars.js';
-import { formatClock, formatGap, formatTime } from './world.js';
+import {
+  VIEW_W, VIEW_H, SEG_LEN, SEGMENTS, DRAW_DIST, RUMBLE, ROAD_HALF,
+  CAM_HEIGHT, CAM_DEPTH, MAX_SPEED, LAPS, PALETTE, LIVERIES,
+} from './config.js';
+import { makeRng } from './random.js';
+import { segmentAt } from './track.js';
+import { drawCar, drawLiveryChip } from './cars.js';
+import { standings, gapToLeader, fmtTime } from './world.js';
 
-export const SCREEN_TITLE = 'title';
-export const SCREEN_PLAY = 'play';
-export const SCREEN_PAUSED = 'paused';
-export const SCREEN_OVER = 'over';
-
-const HORIZON_Y = 330;
-
-/** The minimap's stylised circuit: a seeded closed loop, cars placed by lap progress. */
-function buildMapLoop(random) {
-  const points = [];
-  const a1 = 0.14 + random() * 0.08;
-  const a2 = 0.07 + random() * 0.06;
-  const p1 = random() * Math.PI * 2;
-  const p2 = random() * Math.PI * 2;
-  for (let i = 0; i < 160; i += 1) {
-    const t = (i / 160) * Math.PI * 2;
-    const r = 1 + a1 * Math.sin(3 * t + p1) + a2 * Math.cos(2 * t + p2);
-    points.push({ x: Math.cos(t) * r, y: Math.sin(t) * r * 0.62 });
-  }
-  return points;
+const HORIZON = 360;
+let menuHits = [];
+export function getMenuHits() {
+  return menuHits;
+}
+let hudHits = [];
+export function getHudHits() {
+  return hudHits;
 }
 
-export function createRenderer(canvas, random) {
-  const context = canvas.getContext('2d');
-  const view = { scale: 1, x: 0, y: 0 };
-  const mapLoop = buildMapLoop(random);
-  // Two mountain ridges, drawn as silhouettes with different parallax.
-  const ridgeFar = [];
-  const ridgeNear = [];
-  for (let i = 0; i < 40; i += 1) {
-    ridgeFar.push(0.35 + random() * 0.5);
-    ridgeNear.push(0.55 + random() * 0.45);
+// --- static sky furniture, built once from the world seed ----------------
+const ridgeRng = makeRng(20261203);
+function ridgePoints(baseY, amp, step) {
+  const pts = [];
+  for (let x = -40; x <= VIEW_W + 40; x += step) {
+    pts.push([x, baseY - ridgeRng() * amp]);
   }
-  let skyOffset = 0;
-  let hillOffset = 0;
-  let treeOffset = 0;
-  let hitZones = [];
+  return pts;
+}
+const RIDGE_FAR = ridgePoints(HORIZON, 46, 90);
+const RIDGE_NEAR = ridgePoints(HORIZON, 70, 64);
+const CLOUDS = [
+  { x: 260, y: 150, w: 70, h: 15 },
+  { x: 940, y: 110, w: 88, h: 17 },
+  { x: 1180, y: 200, w: 60, h: 12 },
+];
 
-  function resize() {
-    const ratio = window.devicePixelRatio || 1;
-    const width = Math.round(window.innerWidth * ratio);
-    const height = Math.round(window.innerHeight * ratio);
-    canvas.width = width;
-    canvas.height = height;
-    view.scale = Math.min(width / FIELD.width, height / FIELD.height);
-    view.x = (width - FIELD.width * view.scale) / 2;
-    view.y = (height - FIELD.height * view.scale) / 2;
+// --- projection -----------------------------------------------------------
+function projectPoint(p, camX, camY, camZ) {
+  p.camera.x = p.world.x - camX;
+  p.camera.y = p.world.y - camY;
+  p.camera.z = p.world.z - camZ;
+  p.screen.scale = CAM_DEPTH / Math.max(p.camera.z, 0.0001);
+  p.screen.x = Math.round(VIEW_W / 2 + p.screen.scale * p.camera.x * VIEW_W / 2);
+  p.screen.y = Math.round(VIEW_H / 2 - p.screen.scale * p.camera.y * VIEW_H / 2);
+  p.screen.w = Math.round(p.screen.scale * ROAD_HALF * VIEW_W / 2);
+}
+
+// Clip a point that sits behind the camera plane onto the plane itself:
+// interpolate in camera space, then project. The road's near edge then
+// lands below the bottom of the screen, so the road fills the frame and
+// the car sits on it instead of floating over a void.
+function clipPoint(a, b) {
+  const t = (CAM_DEPTH - a.camera.z) / (b.camera.z - a.camera.z);
+  const cx = a.camera.x + (b.camera.x - a.camera.x) * t;
+  const cy = a.camera.y + (b.camera.y - a.camera.y) * t;
+  return {
+    screen: {
+      scale: 1,
+      x: Math.round(VIEW_W / 2 + cx * VIEW_W / 2),
+      y: Math.round(VIEW_H / 2 - cy * VIEW_H / 2),
+      w: Math.round(ROAD_HALF * VIEW_W / 2),
+    },
+    world: { x: a.world.x + (b.world.x - a.world.x) * t },
+  };
+}
+
+function poly(ctx, x1, y1, x2, y2, x3, y3, x4, y4, color) {
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.moveTo(x1, y1);
+  ctx.lineTo(x2, y2);
+  ctx.lineTo(x3, y3);
+  ctx.lineTo(x4, y4);
+  ctx.closePath();
+  ctx.fill();
+}
+
+// --- sky ------------------------------------------------------------------
+function drawSky(ctx, sunX, sunY, sunR, striped) {
+  const g = ctx.createLinearGradient(0, 0, 0, HORIZON + 30);
+  g.addColorStop(0, PALETTE.skyTop);
+  g.addColorStop(0.45, PALETTE.skyMid);
+  g.addColorStop(0.75, PALETTE.skyLow);
+  g.addColorStop(1, PALETTE.horizon);
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, VIEW_W, HORIZON + 30);
+
+  drawSun(ctx, sunX, sunY, sunR, striped);
+
+  // Clouds: soft dark-purple ellipses, kept small so they read as haze.
+  ctx.fillStyle = 'rgba(58, 28, 84, 0.35)';
+  for (const c of CLOUDS) {
+    ctx.beginPath();
+    ctx.ellipse(c.x, c.y, c.w, c.h, 0, 0, Math.PI * 2);
+    ctx.fill();
   }
 
-  const fonts = new Map();
-  function text(value, x, y, size, color, align, font = FONT, weight = '') {
-    const key = `${weight}|${size}|${font}`;
-    if (!fonts.has(key)) fonts.set(key, `${weight} ${size}px ${font}`.trim());
-    context.font = fonts.get(key);
-    context.fillStyle = color;
-    context.textAlign = align;
-    context.textBaseline = 'alphabetic';
-    context.fillText(value, x, y);
-  }
+  // Mountain ridges, far pale then near dark.
+  ctx.fillStyle = PALETTE.mountainFar;
+  ctx.beginPath();
+  ctx.moveTo(-40, HORIZON + 2);
+  for (const [x, y] of RIDGE_FAR) ctx.lineTo(x, y);
+  ctx.lineTo(VIEW_W + 40, HORIZON + 2);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = PALETTE.mountainNear;
+  ctx.beginPath();
+  ctx.moveTo(-40, HORIZON + 2);
+  for (const [x, y] of RIDGE_NEAR) ctx.lineTo(x, y);
+  ctx.lineTo(VIEW_W + 40, HORIZON + 2);
+  ctx.closePath();
+  ctx.fill();
+}
 
-  function fitText(value, maxWidth, size, font, weight = '') {
-    let s = size;
-    const key = (v) => `${weight}|${v}|${font}`;
-    while (s > 8) {
-      if (!fonts.has(key(s))) fonts.set(key(s), `${weight} ${s}px ${font}`.trim());
-      context.font = fonts.get(key(s));
-      if (context.measureText(value).width <= maxWidth) return s;
-      s -= 1;
+// The retro sun: a warm disc with horizontal stripe gaps that grow
+// towards the bottom, exactly like the v1 title screen.
+export function drawSun(ctx, cx, cy, r, striped) {
+  const g = ctx.createLinearGradient(0, cy - r, 0, cy + r);
+  g.addColorStop(0, PALETTE.sunCore);
+  g.addColorStop(0.55, PALETTE.sunMid);
+  g.addColorStop(1, PALETTE.sunEdge);
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(cx, cy, r, 0, Math.PI * 2);
+  ctx.clip();
+  ctx.fillStyle = g;
+  ctx.fillRect(cx - r, cy - r, r * 2, r * 2);
+  if (striped) {
+    // Cut the sky colour back through the lower half in widening bars.
+    ctx.fillStyle = PALETTE.skyLow;
+    let y = cy + r * 0.08;
+    let h = r * 0.045;
+    while (y < cy + r) {
+      ctx.fillRect(cx - r, y, r * 2, h);
+      y += h + r * 0.11;
+      h *= 1.5;
     }
-    return s;
   }
+  ctx.restore();
+}
 
-  function project(p, cameraX, cameraY, cameraZ) {
-    p.camera.x = (p.world.x || 0) - cameraX;
-    p.camera.y = (p.world.y || 0) - cameraY;
-    p.camera.z = (p.world.z || 0) - cameraZ;
-    p.screen.scale = CAMERA_DEPTH / p.camera.z;
-    p.screen.x = Math.round(FIELD.width / 2 + p.screen.scale * p.camera.x * (FIELD.width / 2));
-    p.screen.y = Math.round(FIELD.height / 2 - p.screen.scale * p.camera.y * (FIELD.height / 2));
-    p.screen.w = Math.round(p.screen.scale * ROAD_WIDTH * (FIELD.width / 2));
-  }
-
-  function polygon(x1, y1, x2, y2, x3, y3, x4, y4, color) {
-    context.fillStyle = color;
-    context.beginPath();
-    context.moveTo(x1, y1);
-    context.lineTo(x2, y2);
-    context.lineTo(x3, y3);
-    context.lineTo(x4, y4);
-    context.closePath();
-    context.fill();
-  }
-
-  function drawSky(state, dt) {
-    const player = state.player;
-    const speedRatio = player ? player.speed / PLAYER.maxSpeed : 0.4;
-    const seg = state.track.segments[Math.floor(((player ? player.dist : 0) % state.track.length) / SEG_LEN)];
-    const curve = seg ? seg.curve : 0;
-    skyOffset += curve * speedRatio * dt * 0.06;
-    hillOffset += curve * speedRatio * dt * 0.18;
-    treeOffset += curve * speedRatio * dt * 0.5;
-
-    const sky = context.createLinearGradient(0, 0, 0, HORIZON_Y + 40);
-    sky.addColorStop(0, PALETTE.skyTop);
-    sky.addColorStop(0.55, PALETTE.skyMid);
-    sky.addColorStop(0.85, PALETTE.skyLow);
-    sky.addColorStop(1, PALETTE.horizon);
-    context.fillStyle = sky;
-    context.fillRect(0, 0, FIELD.width, HORIZON_Y + 40);
-
-    // Low sun, half-sunk into the haze.
-    const sunX = FIELD.width / 2 - skyOffset * 900 - (player ? player.x * 26 : 0);
-    const sunY = HORIZON_Y - 42;
-    const glow = context.createRadialGradient(sunX, sunY, 8, sunX, sunY, 150);
-    glow.addColorStop(0, 'rgba(255, 233, 163, 0.9)');
-    glow.addColorStop(0.35, 'rgba(255, 179, 71, 0.45)');
-    glow.addColorStop(1, 'rgba(255, 179, 71, 0)');
-    context.fillStyle = glow;
-    context.fillRect(sunX - 150, sunY - 150, 300, 300);
-    context.fillStyle = PALETTE.sunCore;
-    context.beginPath();
-    context.arc(sunX, sunY, 46, 0, Math.PI * 2);
-    context.fill();
-
-    // Mountain ridges, two layers of parallax.
-    drawRidge(ridgeFar, HORIZON_Y - 8, 120, hillOffset, PALETTE.mountainFar);
-    drawRidge(ridgeNear, HORIZON_Y + 6, 78, treeOffset, PALETTE.mountainNear);
-
-    // A strip of sea catching the sunset.
-    const sea = context.createLinearGradient(0, HORIZON_Y + 6, 0, HORIZON_Y + 40);
-    sea.addColorStop(0, '#ff8a3d');
-    sea.addColorStop(0.25, '#7a2d63');
-    sea.addColorStop(1, PALETTE.sea);
-    context.fillStyle = sea;
-    context.fillRect(0, HORIZON_Y + 6, FIELD.width, 34);
-    context.fillStyle = 'rgba(255, 233, 163, 0.35)';
-    for (let i = 0; i < 7; i += 1) {
-      const y = HORIZON_Y + 12 + i * 4;
-      const w = 60 + ((i * 53) % 140);
-      context.fillRect(FIELD.width / 2 - w / 2 + Math.sin(skyOffset * 20 + i) * 30, y, w, 1.5);
+// --- sprites ---------------------------------------------------------------
+function drawSprite(ctx, type, x, y, w, h) {
+  if (type === 'pine') {
+    ctx.fillStyle = '#3a2a1a';
+    ctx.fillRect(x - w * 0.04, y - h * 0.2, w * 0.08, h * 0.2);
+    ctx.fillStyle = '#1e4d2b';
+    for (let i = 0; i < 3; i++) {
+      const ly = y - h * (0.15 + i * 0.26);
+      const lw = w * (0.5 - i * 0.13);
+      ctx.beginPath();
+      ctx.moveTo(x - lw, ly);
+      ctx.lineTo(x, ly - h * 0.3);
+      ctx.lineTo(x + lw, ly);
+      ctx.closePath();
+      ctx.fill();
     }
-  }
-
-  function drawRidge(ridge, baseY, amp, offset, color) {
-    context.fillStyle = color;
-    context.beginPath();
-    context.moveTo(-4, HORIZON_Y + 40);
-    const step = FIELD.width / (ridge.length - 1);
-    for (let i = 0; i < ridge.length; i += 1) {
-      const x = i * step - ((offset * 1400) % step);
-      const y = baseY - ridge[i] * amp;
-      context.lineTo(x, y);
-    }
-    context.lineTo(FIELD.width + 4, HORIZON_Y + 40);
-    context.closePath();
-    context.fill();
-  }
-
-  /**
-   * A palm silhouette. (sx, sy) are pixels per world unit on each axis at this depth, so
-   * the palm keeps its real size: about 800 world units tall against a 2100-wide road.
-   */
-  function drawPalm(x, baseY, sx, sy, sizeScale) {
-    const h = 800 * sy * sizeScale;
-    const lean = 200 * sx * sizeScale;
-    context.save();
-    context.strokeStyle = '#160a2e';
-    context.lineWidth = Math.max(1.5, 55 * sx * sizeScale);
-    context.lineCap = 'round';
-    context.beginPath();
-    context.moveTo(x, baseY);
-    context.quadraticCurveTo(x + lean * 0.4, baseY - h * 0.6, x + lean, baseY - h);
-    context.stroke();
-    const topX = x + lean;
-    const topY = baseY - h;
-    context.lineWidth = Math.max(1.2, 34 * sx * sizeScale);
-    for (let i = 0; i < 6; i += 1) {
-      const a = (-0.15 - i * 0.32) * Math.PI;
-      const len = 380 * sx * sizeScale * (1 - Math.abs(i - 2.5) * 0.12);
-      const ex = topX + Math.cos(a) * len;
-      const ey = topY + Math.sin(a) * len * 0.55 + 90 * sy * sizeScale;
-      context.beginPath();
-      context.moveTo(topX, topY);
-      context.quadraticCurveTo(topX + Math.cos(a) * len * 0.5, topY + Math.sin(a) * len * 0.4 - 70 * sy * sizeScale, ex, ey);
-      context.stroke();
-    }
-    context.restore();
-  }
-
-  /** A roadside billboard. The text is shrunk until it fits the panel — never clipped. */
-  function drawBillboard(x, baseY, sx, sy, boardText) {
-    const w = 1300 * sx;
-    const h = 620 * sy;
-    const postH = 380 * sy;
-    // A billboard right beside the camera is wider than the frame: no clamp can fit it,
-    // so it is skipped until it is far enough to read whole.
-    if (w > 760) return;
-    // Keep the whole panel inside the frame: a billboard sliding past the edge keeps its
-    // text readable instead of clipping mid-word (the old build's flaw).
-    const cx = Math.max(w / 2 + 10, Math.min(FIELD.width - w / 2 - 10, x));
-    x = cx;
-    context.fillStyle = '#160a2e';
-    context.fillRect(x - w * 0.42, baseY - postH, Math.max(2, 60 * sx), postH);
-    context.fillRect(x + w * 0.42 - Math.max(2, 60 * sx), baseY - postH, Math.max(2, 60 * sx), postH);
-    const panelY = baseY - postH - h;
-    const grad = context.createLinearGradient(x - w / 2, panelY, x + w / 2, panelY + h);
-    grad.addColorStop(0, '#2a1650');
-    grad.addColorStop(1, '#1a1033');
-    context.fillStyle = grad;
-    context.fillRect(x - w / 2, panelY, w, h);
-    context.strokeStyle = PALETTE.amber;
-    context.lineWidth = Math.max(1.5, 22 * sx);
-    context.strokeRect(x - w / 2, panelY, w, h);
-    const size = fitText(boardText, w * 0.86, h * 0.62, DISPLAY_FONT, '900');
-    text(boardText, x, panelY + h / 2 + size * 0.36, size, PALETTE.amber, 'center', DISPLAY_FONT, '900');
-  }
-
-  /** The start gantry, drawn from the segment's own projection so it sits over the road. */
-  function drawGantry(proj) {
-    const scale = proj.p1.screen.scale;
-    const leftX = proj.p1.screen.x - scale * ROAD_WIDTH * 1.15 * (FIELD.width / 2);
-    const rightX = proj.p1.screen.x + scale * ROAD_WIDTH * 1.15 * (FIELD.width / 2);
-    const baseY = proj.p1.screen.y;
-    const topY = baseY - proj.p1.screen.w * 0.34;
-    const beamH = Math.max(4, proj.p1.screen.w * 0.045);
-    context.fillStyle = '#160a2e';
-    context.fillRect(leftX - 6, topY, 12, baseY - topY);
-    context.fillRect(rightX - 6, topY, 12, baseY - topY);
-    context.fillStyle = '#241038';
-    context.fillRect(leftX, topY, rightX - leftX, beamH);
-    context.fillStyle = PALETTE.amber;
-    context.fillRect(leftX, topY + beamH - 3, rightX - leftX, 3);
-    const size = fitText('SUNSET GP', (rightX - leftX) * 0.6, Math.max(10, beamH * 2.2), DISPLAY_FONT, '900');
-    text('SUNSET GP', (leftX + rightX) / 2, topY + beamH * 0.72, size, PALETTE.text, 'center', DISPLAY_FONT, '900');
-  }
-
-  function drawRoad(state, camera) {
-    const track = state.track;
-    const total = track.segments.length;
-    const playerDist = state.player ? state.player.dist : 0;
-    // The camera trails the player by playerZ (camera height x depth): the road at the
-    // player's own distance is what the bottom of the screen shows, so the car sits on the
-    // road and rivals just ahead are actually visible. (With the camera at the player's
-    // distance instead, the near road fell below the frame and every rival closer than
-    // ~800 units was drawn off the bottom edge.)
-    const playerZ = camera.height * CAMERA_DEPTH;
-    const cameraZ = playerDist - playerZ;
-    const camDist = ((cameraZ % track.length) + track.length) % track.length;
-    const baseIndex = Math.floor(camDist / SEG_LEN);
-    const basePercent = (camDist - baseIndex * SEG_LEN) / SEG_LEN;
-    const playerSegment = track.segments[baseIndex];
-    const position = cameraZ;
-    let x = 0;
-    let dx = -(playerSegment.curve * basePercent);
-    let maxY = FIELD.height;
-    const projected = new Map();
-
-    // The loop must never wrap past the track's own segment count: the segments are shared
-    // objects, and a second visit re-projects one in place, corrupting the projection the
-    // first visit stored (a rival ahead then reads a screen x thousands of pixels off).
-    const drawCount = Math.min(DRAW_DISTANCE, total);
-    for (let n = 0; n < drawCount; n += 1) {
-      const seg = track.segments[(baseIndex + n) % total];
-      const looped = seg.index < baseIndex ? track.length : 0;
-      seg.p1.camera = {};
-      seg.p1.screen = {};
-      seg.p2.camera = {};
-      seg.p2.screen = {};
-      project(seg.p1, state.player.x * ROAD_WIDTH - x, camera.height, position - looped, camera);
-      project(seg.p2, state.player.x * ROAD_WIDTH - x - dx, camera.height, position - looped, camera);
-      x += dx;
-      dx += seg.curve;
-      if (seg.p1.camera.z <= CAMERA_DEPTH || seg.p2.screen.y >= seg.p1.screen.y || seg.p2.screen.y >= maxY) continue;
-      projected.set(seg.index, seg);
-      // Grass.
-      context.fillStyle = seg.shade ? PALETTE.grassLight : PALETTE.grassDark;
-      context.fillRect(0, seg.p2.screen.y, FIELD.width, seg.p1.screen.y - seg.p2.screen.y);
-      // Rumble strips.
-      polygon(
-        seg.p1.screen.x - seg.p1.screen.w * 1.22, seg.p1.screen.y,
-        seg.p1.screen.x + seg.p1.screen.w * 1.22, seg.p1.screen.y,
-        seg.p2.screen.x + seg.p2.screen.w * 1.22, seg.p2.screen.y,
-        seg.p2.screen.x - seg.p2.screen.w * 1.22, seg.p2.screen.y,
-        seg.shade ? PALETTE.rumbleLight : PALETTE.rumbleDark,
+    ctx.fillStyle = 'rgba(255, 150, 80, 0.25)';
+    ctx.beginPath();
+    ctx.moveTo(x, y - h * 0.93);
+    ctx.lineTo(x + w * 0.24, y - h * 0.15);
+    ctx.lineTo(x + w * 0.1, y - h * 0.15);
+    ctx.closePath();
+    ctx.fill();
+  } else if (type === 'palm') {
+    ctx.strokeStyle = '#4a2c3a';
+    ctx.lineWidth = Math.max(2, w * 0.06);
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.quadraticCurveTo(x + w * 0.12, y - h * 0.5, x + w * 0.05, y - h);
+    ctx.stroke();
+    ctx.strokeStyle = '#2e1a2e';
+    ctx.lineWidth = Math.max(1.5, w * 0.04);
+    const topX = x + w * 0.05;
+    const topY = y - h;
+    for (let i = 0; i < 6; i++) {
+      const a = -Math.PI * (0.12 + i * 0.15);
+      ctx.beginPath();
+      ctx.moveTo(topX, topY);
+      ctx.quadraticCurveTo(
+        topX + Math.cos(a) * w * 0.45, topY + Math.sin(a) * h * 0.35 + h * 0.18,
+        topX + Math.cos(a) * w * 0.62, topY + Math.sin(a) * h * 0.5 + h * 0.42,
       );
-      // Road.
-      polygon(
-        seg.p1.screen.x - seg.p1.screen.w, seg.p1.screen.y,
-        seg.p1.screen.x + seg.p1.screen.w, seg.p1.screen.y,
-        seg.p2.screen.x + seg.p2.screen.w, seg.p2.screen.y,
-        seg.p2.screen.x - seg.p2.screen.w, seg.p2.screen.y,
-        seg.shade ? PALETTE.roadLight : PALETTE.roadDark,
-      );
-      // Start line: checkers on segment 0.
-      if (seg.index === 0) {
-        const rows = 2;
-        const cols = 12;
-        for (let r = 0; r < rows; r += 1) {
-          for (let c = 0; c < cols; c += 1) {
-            if ((r + c) % 2 !== 0) continue;
-            const t0 = c / cols;
-            const t1 = (c + 1) / cols;
-            const y0 = seg.p1.screen.y - ((seg.p1.screen.y - seg.p2.screen.y) * (r / rows));
-            const y1 = seg.p1.screen.y - ((seg.p1.screen.y - seg.p2.screen.y) * ((r + 1) / rows));
-            const x0 = seg.p1.screen.x - seg.p1.screen.w + (2 * seg.p1.screen.w) * t0;
-            const x1 = seg.p1.screen.x - seg.p1.screen.w + (2 * seg.p1.screen.w) * t1;
-            context.fillStyle = '#f5efdf';
-            context.fillRect(x0, y1, x1 - x0, y0 - y1);
-          }
-        }
+      ctx.stroke();
+    }
+  } else if (type === 'bush') {
+    ctx.fillStyle = '#2e5d33';
+    ctx.beginPath();
+    ctx.ellipse(x - w * 0.2, y - h * 0.25, w * 0.3, h * 0.3, 0, 0, Math.PI * 2);
+    ctx.ellipse(x + w * 0.2, y - h * 0.22, w * 0.28, h * 0.26, 0, 0, Math.PI * 2);
+    ctx.ellipse(x, y - h * 0.4, w * 0.3, h * 0.32, 0, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (type === 'rock') {
+    ctx.fillStyle = '#8a7a68';
+    ctx.beginPath();
+    ctx.moveTo(x - w * 0.5, y);
+    ctx.lineTo(x - w * 0.3, y - h * 0.8);
+    ctx.lineTo(x + w * 0.15, y - h);
+    ctx.lineTo(x + w * 0.5, y - h * 0.35);
+    ctx.lineTo(x + w * 0.42, y);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = 'rgba(255, 190, 120, 0.3)';
+    ctx.beginPath();
+    ctx.moveTo(x - w * 0.3, y - h * 0.8);
+    ctx.lineTo(x + w * 0.15, y - h);
+    ctx.lineTo(x + w * 0.05, y - h * 0.2);
+    ctx.closePath();
+    ctx.fill();
+  } else if (type === 'building') {
+    ctx.fillStyle = '#5a4a72';
+    ctx.fillRect(x - w / 2, y - h, w, h);
+    ctx.fillStyle = 'rgba(255, 190, 110, 0.75)';
+    const cols = Math.max(2, Math.floor(w / 14));
+    for (let i = 0; i < cols; i++) {
+      ctx.fillRect(x - w / 2 + 6 + i * ((w - 12) / cols), y - h + 6, 4, 5);
+    }
+  }
+}
+
+// --- the road ---------------------------------------------------------------
+// Classic segment projection: the camera sits at the player's z, segments
+// are drawn far to near, and a segment whose near end is behind the camera
+// is skipped — the next segment starts exactly where it ends, so the road
+// still reaches the bottom of the screen.
+function renderRoad(ctx, world, camX, camY, camZ, showGantry) {
+  const track = world.track;
+  // Absolute segment under the camera (the lap count is part of it); the
+  // table only holds one lap, so each segment's z is its table z plus the
+  // lap offset. This keeps the road correct on laps 2..5, not just lap 1.
+  const baseAbs = Math.floor(camZ / SEG_LEN);
+  let maxY = VIEW_H;
+  for (let n = 0; n < DRAW_DIST; n++) {
+    const absIdx = baseAbs + n;
+    const seg = track.segments[((absIdx % SEGMENTS) + SEGMENTS) % SEGMENTS];
+    const lapOff = Math.floor(absIdx / SEGMENTS) * track.length;
+    const a = { world: { x: seg.p1.world.x, y: 0, z: seg.p1.world.z + lapOff }, camera: {}, screen: {} };
+    const b = { world: { x: seg.p2.world.x, y: 0, z: seg.p2.world.z + lapOff }, camera: {}, screen: {} };
+    projectPoint(a, camX, camY, camZ);
+    projectPoint(b, camX, camY, camZ);
+    if (b.camera.z <= CAM_DEPTH || b.screen.y >= a.screen.y || b.screen.y >= maxY) continue;
+    // The near end behind the camera is clipped onto the camera plane
+    // instead of dropping the whole segment.
+    const near = a.camera.z <= CAM_DEPTH ? clipPoint(a, b) : a;
+
+    const band = Math.floor(seg.index / RUMBLE) % 2 === 0;
+    // Ground band across the whole screen.
+    ctx.fillStyle = band ? PALETTE.groundLight : PALETTE.groundDark;
+    ctx.fillRect(0, b.screen.y, VIEW_W, near.screen.y - b.screen.y);
+
+    const x1 = near.screen.x, y1 = near.screen.y, w1 = near.screen.w;
+    const x2 = b.screen.x, y2 = b.screen.y, w2 = b.screen.w;
+
+    // The start/finish straight is checkered, like the v1 race shot.
+    if (seg.index < 2) {
+      const cols = 8;
+      for (let c = 0; c < cols; c++) {
+        const f0 = -1 + (2 * c) / cols;
+        const f1 = -1 + (2 * (c + 1)) / cols;
+        const col = (c + seg.index) % 2 === 0 ? '#14141c' : '#f2ede4';
+        poly(ctx,
+          x1 + w1 * f0, y1, x1 + w1 * f1, y1,
+          x2 + w2 * f1, y2, x2 + w2 * f0, y2, col);
       }
-      // Lane dashes, two of them, on the light segments.
-      if (seg.shade) {
-        for (const lane of [-0.33, 0.33]) {
-          const w1 = seg.p1.screen.w * 0.02;
-          const w2 = seg.p2.screen.w * 0.02;
-          polygon(
-            seg.p1.screen.x + seg.p1.screen.w * lane - w1, seg.p1.screen.y,
-            seg.p1.screen.x + seg.p1.screen.w * lane + w1, seg.p1.screen.y,
-            seg.p2.screen.x + seg.p2.screen.w * lane + w2, seg.p2.screen.y,
-            seg.p2.screen.x + seg.p2.screen.w * lane - w2, seg.p2.screen.y,
-            PALETTE.line,
-          );
-        }
-      }
-      maxY = seg.p1.screen.y;
-    }
-    return { projected, baseIndex };
-  }
-
-  function drawSprites(state, camera, road) {
-    const track = state.track;
-    const total = track.segments.length;
-    const playerDist = state.player ? state.player.dist : 0;
-    // Far to near so nearer dressing overlaps farther. Same cap as drawRoad: no wrapping.
-    const drawCount = Math.min(DRAW_DISTANCE, total);
-    for (let n = drawCount - 1; n >= 0; n -= 1) {
-      const seg = track.segments[(road.baseIndex + n) % total];
-      const proj = road.projected.get(seg.index);
-      if (!proj) continue;
-      for (const sprite of seg.sprites) {
-        if (sprite.kind === 'gantry') {
-          drawGantry(proj);
-          continue;
-        }
-        const scale = proj.p1.screen.scale;
-        const spriteX = proj.p1.screen.x + scale * sprite.offset * sprite.side * ROAD_WIDTH * (FIELD.width / 2);
-        const baseY = proj.p1.screen.y;
-        if (sprite.kind === 'palm') {
-          drawPalm(spriteX, baseY, scale * (FIELD.width / 2), scale * (FIELD.height / 2), sprite.scale);
-        } else if (sprite.kind === 'billboard') {
-          drawBillboard(spriteX, baseY, scale * (FIELD.width / 2), scale * (FIELD.height / 2), sprite.text);
-        }
-      }
-    }
-  }
-
-  function drawRivals(state, camera, road) {
-    const track = state.track;
-    const playerDist = state.player.dist;
-    const list = [];
-    for (const rival of state.rivals) {
-      let rel = ((rival.dist - playerDist) % track.length + track.length) % track.length;
-      if (rel > track.length / 2) rel -= track.length;
-      // Closer than this, a rival's projected car is wider than the screen: it is beside
-      // or under the camera, not ahead of it, so it is not drawn.
-      if (rel <= 350 || rel > DRAW_DISTANCE * SEG_LEN) continue;
-      // The rival's own segment, by absolute distance: the camera trails the player, so
-      // the segment index is not the base index plus the gap in segments.
-      const segIndex = Math.floor((((rival.dist % track.length) + track.length) % track.length) / SEG_LEN);
-      const seg = track.segments[segIndex];
-      const proj = road.projected.get(seg.index);
-      if (!proj) continue;
-      list.push({ rival, rel, seg, proj });
-    }
-    // Far to near.
-    list.sort((a, b) => b.rel - a.rel);
-    for (const { rival, seg, proj } of list) {
-      const scale = proj.p1.screen.scale;
-      const carX = proj.p1.screen.x + scale * rival.x * ROAD_WIDTH * (FIELD.width / 2);
-      // Width in pixels is the car's real width (430 world units) times the projection
-      // scale: a car far ahead is small, one a few seconds ahead is large, as it should be.
-      const carW = Math.max(8, PLAYER.widthWorld * scale * (FIELD.width / 2));
-      drawCar(context, carX, proj.p1.screen.y + 2, carW, rival.color, rival.number, { alpha: 1 });
-    }
-  }
-
-  function drawParticles(state, camera, road) {
-    const playerDist = state.player.dist;
-    for (const pt of state.particles) {
-      let rel = pt.z - playerDist;
-      if (rel > 0 || rel < -DRAW_DISTANCE * SEG_LEN) continue;
-      // Particles sit just behind the player: draw them in screen space near the car.
-      const fade = 1 - pt.age / pt.life;
-      const px = FIELD.width / 2 + (pt.x - state.player.x) * 260 + (Math.sin(pt.age * 9 + pt.z) * 14);
-      const py = 668 - (-rel) * 0.9;
-      context.fillStyle = `rgba(200, 190, 220, ${0.35 * fade})`;
-      context.beginPath();
-      context.arc(px, py, pt.size * 90 * fade + 4, 0, Math.PI * 2);
-      context.fill();
-    }
-  }
-
-  function drawPlayerCar(state, camera) {
-    const p = state.player;
-    const tilt = p.drift * (p.x < 0 ? 1 : -1) * 0.05 + (p.steerVisual || 0) * 0.02;
-    drawCar(context, FIELD.width / 2 + p.x * 26, camera.carY, camera.carW, p.color, p.number, {
-      tilt,
-      brake: state.braking === true,
-    });
-    if (p.offRoad) {
-      text('OFF TRACK — SLOWING', FIELD.width / 2, 560, 20, PALETTE.amber, 'center', FONT, '700');
-    }
-  }
-
-  function drawMinimap(state) {
-    const bx = 20;
-    const by = 588;
-    const bw = 176;
-    const bh = 112;
-    context.fillStyle = PALETTE.panel;
-    context.strokeStyle = PALETTE.panelEdge;
-    context.lineWidth = 1;
-    roundRectPath(bx, by, bw, bh, 10);
-    context.fill();
-    context.stroke();
-    const cx = bx + bw / 2;
-    const cy = by + bh / 2;
-    const sx = bw / 2.6;
-    const sy = bh / 2.6;
-    context.strokeStyle = 'rgba(245, 239, 223, 0.5)';
-    context.lineWidth = 3;
-    context.beginPath();
-    for (let i = 0; i <= mapLoop.length; i += 1) {
-      const pt = mapLoop[i % mapLoop.length];
-      const x = cx + pt.x * sx;
-      const y = cy + pt.y * sy;
-      if (i === 0) context.moveTo(x, y);
-      else context.lineTo(x, y);
-    }
-    context.closePath();
-    context.stroke();
-    for (const car of [state.player, ...state.rivals]) {
-      const frac = ((car.progress / state.track.length) + 1) % 1;
-      const idx = Math.floor(frac * mapLoop.length) % mapLoop.length;
-      const pt = mapLoop[idx];
-      const x = cx + pt.x * sx;
-      const y = cy + pt.y * sy;
-      context.fillStyle = car === state.player ? PALETTE.amber : car.color;
-      context.beginPath();
-      context.arc(x, y, car === state.player ? 5 : 3.6, 0, Math.PI * 2);
-      context.fill();
-      if (car === state.player) {
-        context.strokeStyle = '#120b26';
-        context.lineWidth = 1.5;
-        context.stroke();
+    } else {
+      // Road surface.
+      poly(ctx, x1 - w1, y1, x1 + w1, y1, x2 + w2, y2, x2 - w2, y2,
+        band ? PALETTE.roadLight : PALETTE.roadDark);
+      // Curbs: red and white, alternating with the band.
+      const curb = w1 * 0.09;
+      const curb2 = w2 * 0.09;
+      const curbCol = band ? PALETTE.curbRed : PALETTE.curbWhite;
+      poly(ctx, x1 - w1 - curb, y1, x1 - w1, y1, x2 - w2, y2, x2 - w2 - curb2, y2, curbCol);
+      poly(ctx, x1 + w1, y1, x1 + w1 + curb, y1, x2 + w2 + curb2, y2, x2 + w2, y2, curbCol);
+      // Centre dashed line.
+      if (seg.index % 2 === 0) {
+        const lw1 = Math.max(1, w1 * 0.03);
+        const lw2 = Math.max(1, w2 * 0.03);
+        poly(ctx, x1 - lw1, y1, x1 + lw1, y1, x2 + lw2, y2, x2 - lw2, y2, PALETTE.lineWhite);
       }
     }
-    text('SUNSET CIRCUIT', bx + 10, by + 16, 11, PALETTE.muted, 'left', FONT, '700');
-  }
 
-  function roundRectPath(x, y, w, h, r) {
-    const rr = Math.min(r, w / 2, h / 2);
-    context.beginPath();
-    context.moveTo(x + rr, y);
-    context.arcTo(x + w, y, x + w, y + h, rr);
-    context.arcTo(x + w, y + h, x, y + h, rr);
-    context.arcTo(x, y + h, x, y, rr);
-    context.arcTo(x, y, x + w, y, rr);
-    context.closePath();
-  }
-
-  function drawSpeedo(state, camera) {
-    const cx = 1168;
-    const cy = 618;
-    const r = 74;
-    const p = state.player;
-    const kmh = Math.round(p.speed * 0.55);
-    const ratio = p.speed / PLAYER.maxSpeed;
-    context.fillStyle = PALETTE.panel;
-    context.beginPath();
-    context.arc(cx, cy, r, 0, Math.PI * 2);
-    context.fill();
-    context.strokeStyle = PALETTE.panelEdge;
-    context.lineWidth = 1;
-    context.stroke();
-    // Arc from 135° to 405°.
-    const start = Math.PI * 0.75;
-    const end = Math.PI * 2.25;
-    context.strokeStyle = 'rgba(245, 239, 223, 0.18)';
-    context.lineWidth = 9;
-    context.beginPath();
-    context.arc(cx, cy, r - 12, start, end);
-    context.stroke();
-    const grad = context.createLinearGradient(cx - r, cy - r, cx + r, cy + r);
-    grad.addColorStop(0, PALETTE.amber);
-    grad.addColorStop(1, PALETTE.magenta);
-    context.strokeStyle = grad;
-    context.beginPath();
-    context.arc(cx, cy, r - 12, start, start + (end - start) * ratio);
-    context.stroke();
-    const needleA = start + (end - start) * ratio;
-    context.strokeStyle = PALETTE.text;
-    context.lineWidth = 3;
-    context.beginPath();
-    context.moveTo(cx, cy);
-    context.lineTo(cx + Math.cos(needleA) * (r - 44), cy + Math.sin(needleA) * (r - 44));
-    context.stroke();
-    context.fillStyle = PALETTE.text;
-    context.beginPath();
-    context.arc(cx, cy, 5, 0, Math.PI * 2);
-    context.fill();
-    text(String(kmh), cx, cy + 40, 34, PALETTE.text, 'center', DISPLAY_FONT, '900');
-    text('km/h', cx, cy + 58, 12, PALETTE.muted, 'center', FONT, '700');
-    text(`${camera.name} · C`, cx, cy + r + 20, 11, PALETTE.muted, 'center', FONT, '700');
-  }
-
-  function drawStandings(state) {
-    const bx = 1032;
-    const by = 58;
-    const bw = 228;
-    const rowH = 26;
-    const bh = 30 + state.order.length * rowH + 8;
-    context.fillStyle = PALETTE.panel;
-    context.strokeStyle = PALETTE.panelEdge;
-    context.lineWidth = 1;
-    roundRectPath(bx, by, bw, bh, 10);
-    context.fill();
-    context.stroke();
-    text('STANDINGS', bx + 14, by + 20, 12, PALETTE.amber, 'left', FONT, '700');
-    state.order.forEach((car, i) => {
-      const y = by + 30 + i * rowH;
-      if (car === state.player) {
-        context.fillStyle = 'rgba(255, 179, 71, 0.16)';
-        roundRectPath(bx + 6, y - 15, bw - 12, rowH - 4, 6);
-        context.fill();
+    // Start gantry over the line, drawn on the first visible segment past it.
+    // (Not on the title screen: the attract camera sits right on the line
+    // and the gantry would cover the subtitle.)
+    if (showGantry && seg.index === 1) {
+      const gy = y1 - w1 * 0.62;
+      const postW = Math.max(3, w1 * 0.06);
+      ctx.fillStyle = '#191423';
+      ctx.fillRect(x1 - w1 - postW, gy, postW, y1 - gy);
+      ctx.fillRect(x1 + w1, gy, postW, y1 - gy);
+      ctx.fillStyle = '#241a33';
+      ctx.fillRect(x1 - w1 - postW, gy, (w1 + postW) * 2, Math.max(4, w1 * 0.12));
+      ctx.fillStyle = '#f2ede4';
+      for (let c = 0; c < 8; c++) {
+        if (c % 2 === 0) ctx.fillRect(x1 - w1 + c * ((w1 * 2) / 8), gy, (w1 * 2) / 8, Math.max(3, w1 * 0.07));
       }
-      text(`P${i + 1}`, bx + 14, y + 4, 14, PALETTE.muted, 'left', FONT, '700');
-      context.fillStyle = car.color;
-      context.beginPath();
-      context.arc(bx + 52, y - 1, 5, 0, Math.PI * 2);
-      context.fill();
-      text(car.name, bx + 64, y + 4, 14, car === state.player ? PALETTE.text : PALETTE.muted, 'left', FONT, car === state.player ? '700' : '');
-      text(formatGap(state.gapToLeader(car)), bx + bw - 12, y + 4, 13, car === state.player ? PALETTE.amber : PALETTE.muted, 'right', FONT, '700');
-    });
-  }
-
-  function pillButton(id, x, y, w, h, label, active) {
-    context.fillStyle = active ? PALETTE.amber : PALETTE.panel;
-    context.strokeStyle = PALETTE.panelEdge;
-    context.lineWidth = 1;
-    roundRectPath(x, y, w, h, h / 2);
-    context.fill();
-    context.stroke();
-    text(label, x + w / 2, y + h / 2 + 5, 13, active ? '#120b26' : PALETTE.text, 'center', FONT, '700');
-    hitZones.push({ id, x, y, w, h });
-  }
-
-  function drawHud(state, ui, camera) {
-    const p = state.player;
-    const pos = state.positionOf(p);
-    text(`P${pos} /6`, 24, 52, 44, PALETTE.text, 'left', DISPLAY_FONT, '900');
-    text(`LAP ${Math.min(p.laps + 1, RACE.laps)} /${RACE.laps}`, 24, 82, 20, PALETTE.amber, 'left', FONT, '700');
-    const raceTime = state.raceState === 'racing' || state.raceState === 'finished' ? state.time - (state.goAt ?? state.time) : 0;
-    text(`TIME ${formatClock(raceTime)}`, FIELD.width / 2, 46, 30, PALETTE.text, 'center', FONT, '700');
-    text(`BEST ${formatTime(state.bestLap)}`, FIELD.width / 2, 72, 16, PALETTE.cyan, 'center', FONT, '700');
-    pillButton('sound', 1052, 14, 104, 32, ui.muted ? 'SOUND OFF' : 'SOUND ON', false);
-    pillButton('pause', 1168, 14, 88, 32, '❚❚ PAUSE', false);
-    drawStandings(state);
-    drawMinimap(state);
-    drawSpeedo(state, camera);
-    if (state.banner) {
-      const alpha = Math.min(1, (state.banner.until - state.time) / 0.8);
-      context.save();
-      context.globalAlpha = Math.max(0, alpha);
-      context.fillStyle = PALETTE.panel;
-      roundRectPath(FIELD.width / 2 - 210, 196, 420, 56, 28);
-      context.fill();
-      context.strokeStyle = PALETTE.cyan;
-      context.lineWidth = 1.5;
-      context.stroke();
-      text(state.banner.title, FIELD.width / 2, 222, 26, PALETTE.text, 'center', DISPLAY_FONT, '900');
-      text(state.banner.sub, FIELD.width / 2, 242, 15, PALETTE.cyan, 'center', FONT, '700');
-      context.restore();
+      ctx.fillStyle = PALETTE.gold;
+      ctx.font = `900 ${Math.max(10, Math.round(w1 * 0.16))}px Arial, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('EMBERLINE GP', x1, gy + Math.max(4, w1 * 0.12) + Math.max(6, w1 * 0.09));
     }
-  }
 
-  function drawCountdown(state) {
-    if (state.raceState !== 'countdown') return;
-    const n = Math.ceil(state.countdown);
-    text(String(n), FIELD.width / 2, 330, 150, PALETTE.text, 'center', DISPLAY_FONT, '900');
-    text('GET READY', FIELD.width / 2, 380, 22, PALETTE.amber, 'center', FONT, '700');
-  }
-
-  function drawMenu(state, ui) {
-    // A scrim over the moving attract road, so the menu text stays readable.
-    context.fillStyle = 'rgba(10, 6, 20, 0.42)';
-    context.fillRect(0, 0, FIELD.width, FIELD.height);
-    const scrim = context.createLinearGradient(0, 0, 760, 0);
-    scrim.addColorStop(0, 'rgba(10, 6, 20, 0.55)');
-    scrim.addColorStop(1, 'rgba(10, 6, 20, 0)');
-    context.fillStyle = scrim;
-    context.fillRect(0, 0, 760, FIELD.height);
-    // Left column.
-    text('PROCEDURAL 3D  ·  CANVAS 2D  ·  DETERMINISTIC', 64, 108, 15, PALETTE.amber, 'left', FONT, '700');
-    const titleGrad = context.createLinearGradient(64, 130, 560, 220);
-    titleGrad.addColorStop(0, PALETTE.amber);
-    titleGrad.addColorStop(0.55, PALETTE.ember);
-    titleGrad.addColorStop(1, PALETTE.magenta);
-    context.font = `900 76px ${DISPLAY_FONT}`;
-    context.fillStyle = titleGrad;
-    context.textAlign = 'left';
-    context.textBaseline = 'alphabetic';
-    context.fillText('Emberline GP', 64, 214);
-    text('SUNSET CIRCUIT  —  5 LAPS  ·  6 DRIVERS', 64, 248, 19, PALETTE.muted, 'left', FONT, '700');
-
-    // Livery picker.
-    text('YOUR LIVERY', 64, 292, 13, PALETTE.muted, 'left', FONT, '700');
-    LIVERIES.forEach((color, i) => {
-      const x = 82 + i * 44;
-      const y = 318;
-      context.fillStyle = color;
-      context.beginPath();
-      context.arc(x, y, 16, 0, Math.PI * 2);
-      context.fill();
-      context.strokeStyle = 'rgba(245, 239, 223, 0.35)';
-      context.lineWidth = 1.5;
-      context.stroke();
-      if (i === ui.liveryIndex) {
-        context.strokeStyle = '#f5efdf';
-        context.lineWidth = 3;
-        context.beginPath();
-        context.arc(x, y, 21, 0, Math.PI * 2);
-        context.stroke();
-        context.fillStyle = 'rgba(255, 179, 71, 0.25)';
-        context.beginPath();
-        context.arc(x, y, 21, 0, Math.PI * 2);
-        context.fill();
-      }
-      hitZones.push({ id: `livery:${i}`, x: x - 21, y: y - 21, w: 42, h: 42 });
-    });
-
-    // Car number stepper.
-    text('CAR NUMBER', 258, 380, 13, PALETTE.muted, 'left', FONT, '700');
-    pillButton('num-down', 64, 356, 44, 40, '−', false);
-    text(String(ui.number), 152, 386, 34, PALETTE.text, 'center', DISPLAY_FONT, '900');
-    pillButton('num-up', 196, 356, 44, 40, '+', false);
-
-    // AI pace.
-    text('AI PACE', 64, 436, 13, PALETTE.muted, 'left', FONT, '700');
-    const paces = ['rookie', 'pro', 'legend'];
-    paces.forEach((pace, i) => {
-      const x = 64 + i * 132;
-      pillButton(`pace:${pace}`, x, 448, 118, 42, pace.toUpperCase(), ui.pace === pace);
-    });
-
-    // Start button.
-    const btnGrad = context.createLinearGradient(64, 520, 340, 584);
-    btnGrad.addColorStop(0, PALETTE.amber);
-    btnGrad.addColorStop(1, PALETTE.magenta);
-    context.fillStyle = btnGrad;
-    roundRectPath(64, 520, 276, 64, 14);
-    context.fill();
-    text('START RACE  ▸', 202, 561, 26, '#120b26', 'center', DISPLAY_FONT, '900');
-    hitZones.push({ id: 'start', x: 64, y: 520, w: 276, h: 64 });
-    text('ENTER ↵', 356, 560, 15, PALETTE.muted, 'left', FONT, '700');
-
-    // Short enough to end before the attract car at the bottom centre, so no word hides
-    // behind it.
-    text('WASD / ←→ drive  ·  SPACE handbrake drift  ·  C camera  ·  R reset', 64, 626, 14, PALETTE.muted, 'left', FONT, '');
-    pillButton('badge1', 64, 648, 330, 26, 'ZERO ASSETS  ·  ZERO NETWORK  ·  SEEDED WORLD', false);
-    text('SUNSET BUILD v3.0', 410, 666, 13, PALETTE.amber, 'left', FONT, '700');
-
-    // Right: preview card with the car, big.
-    const cardX = 660;
-    const cardY = 150;
-    const cardW = 556;
-    const cardH = 372;
-    const cardGrad = context.createLinearGradient(cardX, cardY, cardX, cardY + cardH);
-    cardGrad.addColorStop(0, '#3a1c55');
-    cardGrad.addColorStop(0.55, '#c2415a');
-    cardGrad.addColorStop(1, '#1a1033');
-    context.fillStyle = cardGrad;
-    roundRectPath(cardX, cardY, cardW, cardH, 18);
-    context.fill();
-    context.strokeStyle = PALETTE.panelEdge;
-    context.lineWidth = 1.5;
-    context.stroke();
-    // Sun + road hint inside the card.
-    context.fillStyle = PALETTE.sunCore;
-    context.beginPath();
-    context.arc(cardX + cardW / 2, cardY + 150, 34, 0, Math.PI * 2);
-    context.fill();
-    context.fillStyle = '#241038';
-    context.beginPath();
-    context.moveTo(cardX, cardY + cardH);
-    context.lineTo(cardX + cardW * 0.42, cardY + 240);
-    context.lineTo(cardX + cardW * 0.58, cardY + 240);
-    context.lineTo(cardX + cardW, cardY + cardH);
-    context.closePath();
-    context.fill();
-    drawCar(context, cardX + cardW / 2, cardY + cardH - 56, 360, LIVERIES[ui.liveryIndex], ui.number, {});
-    text(`YOUR CAR  ·  #${ui.number}  ·  REAR CHASE VIEW`, cardX + cardW / 2, cardY + cardH - 18, 14, PALETTE.muted, 'center', FONT, '700');
-  }
-
-  function drawResults(state, best) {
-    context.fillStyle = 'rgba(10, 6, 20, 0.55)';
-    context.fillRect(0, 0, FIELD.width, FIELD.height);
-    const pw = 640;
-    const px = (FIELD.width - pw) / 2;
-    const rows = state.order.length;
-    const ph = 150 + rows * 36 + 70;
-    const py = (FIELD.height - ph) / 2;
-    context.fillStyle = PALETTE.panel;
-    roundRectPath(px, py, pw, ph, 16);
-    context.fill();
-    context.strokeStyle = PALETTE.panelEdge;
-    context.lineWidth = 1.5;
-    context.stroke();
-    text('RACE COMPLETE', FIELD.width / 2, py + 62, 40, PALETTE.text, 'center', DISPLAY_FONT, '900');
-    text('SUNSET CIRCUIT  ·  5 LAPS', FIELD.width / 2, py + 92, 16, PALETTE.muted, 'center', FONT, '700');
-    state.order.forEach((car, i) => {
-      const y = py + 132 + i * 36;
-      if (car === state.player) {
-        context.fillStyle = 'rgba(255, 179, 71, 0.16)';
-        roundRectPath(px + 18, y - 20, pw - 36, 30, 8);
-        context.fill();
-      }
-      // A rival still on its last lap when you finish is placed by progress, not marked DNF:
-      // the table shows the lap it was on, and its best lap so far.
-      const bestLap = car.lapTimes.length > 0 ? Math.min(...car.lapTimes) : null;
-      text(`P${i + 1}`, px + 40, y + 4, 16, PALETTE.muted, 'left', FONT, '700');
-      context.fillStyle = car.color;
-      context.beginPath();
-      context.arc(px + 96, y - 1, 6, 0, Math.PI * 2);
-      context.fill();
-      text(car.name, px + 112, y + 4, 16, car === state.player ? PALETTE.text : PALETTE.muted, 'left', FONT, car === state.player ? '700' : '');
-      text(car.finishTime !== null ? formatTime(car.finishTime) : `LAP ${car.laps}/5`, px + pw - 150, y + 4, 16, PALETTE.text, 'right', FONT, '700');
-      text(`BEST ${formatTime(bestLap)}`, px + pw - 40, y + 4, 13, PALETTE.cyan, 'right', FONT, '700');
-    });
-    text('PRESS ENTER TO RACE AGAIN', FIELD.width / 2, py + ph - 28, 16, PALETTE.amber, 'center', FONT, '700');
-  }
-
-  function drawPaused() {
-    context.fillStyle = 'rgba(10, 6, 20, 0.55)';
-    context.fillRect(0, 0, FIELD.width, FIELD.height);
-    context.fillStyle = PALETTE.panel;
-    roundRectPath(FIELD.width / 2 - 260, 270, 520, 180, 16);
-    context.fill();
-    context.strokeStyle = PALETTE.panelEdge;
-    context.lineWidth = 1.5;
-    context.stroke();
-    text('Paused', FIELD.width / 2, 340, 44, PALETTE.text, 'center', DISPLAY_FONT, '900');
-    text('The sunset will wait for you.', FIELD.width / 2, 380, 18, PALETTE.muted, 'center', FONT, '');
-    text('Press P to resume', FIELD.width / 2, 420, 18, PALETTE.amber, 'center', FONT, '700');
-  }
-
-  /** Paint one frame: the road, the cars, then the HUD or a panel for the screen. */
-  function draw(state, screen, ui, dt) {
-    hitZones = [];
-    context.setTransform(1, 0, 0, 1, 0, 0);
-    context.fillStyle = PALETTE.backdrop;
-    context.fillRect(0, 0, canvas.width, canvas.height);
-    context.setTransform(view.scale, 0, 0, view.scale, view.x, view.y);
-    const camera = CAMERAS[ui.camera ?? 0];
-    drawSky(state, dt);
-    const road = drawRoad(state, camera);
-    drawSprites(state, camera, road);
-    drawRivals(state, camera, road);
-    drawParticles(state, camera, road);
-    drawPlayerCar(state, camera);
-    if (screen === SCREEN_TITLE) {
-      drawMenu(state, ui);
-      return;
+    // Sprites on this segment, back to front by construction.
+    for (const s of seg.sprites) {
+      const sx = near.world.x + s.offset * ROAD_HALF;
+      const scale = near.screen.scale;
+      const sw = scale * s.w * VIEW_W / 2;
+      const sh = scale * s.h * VIEW_W / 2;
+      const scrX = VIEW_W / 2 + scale * (sx - camX) * VIEW_W / 2;
+      if (scrX < -sw || scrX > VIEW_W + sw) continue;
+      drawSprite(ctx, s.type, scrX, a.screen.y, sw, sh);
     }
-    drawHud(state, ui, camera);
-    drawCountdown(state);
-    if (screen === SCREEN_PAUSED) drawPaused();
-    else if (screen === SCREEN_OVER) drawResults(state, ui.best);
+    maxY = b.screen.y;
+  }
+}
+
+// --- rivals -----------------------------------------------------------------
+function renderRivals(ctx, world, camX, camY, camZ) {
+  const track = world.track;
+  for (const a of world.ai) {
+    // Distance ahead of the camera, wrapped onto this lap; anything behind
+    // the camera or beyond the draw distance is not drawn.
+    const dz = (((a.z - camZ) % track.length) + track.length) % track.length;
+    if (dz < 2 || dz > DRAW_DIST * SEG_LEN) continue;
+    const seg = segmentAt(track, a.z);
+    const wx = seg.p1.world.x + a.x;
+    const scale = CAM_DEPTH / Math.max(dz, 1);
+    const scrX = VIEW_W / 2 + scale * (wx - camX) * VIEW_W / 2;
+    const scrY = Math.round(VIEW_H / 2 - scale * (0 - camY) * VIEW_H / 2);
+    const w = scale * 3.4 * VIEW_W / 2;
+    if (w < 6 || scrX < -w || scrX > VIEW_W + w) continue;
+    drawCar(ctx, scrX, scrY, w, { body: a.color, dark: a.color, light: a.color, stripe: '#ffffff' }, { num: a.num, glow: 0.4 });
+  }
+}
+
+// --- HUD ---------------------------------------------------------------------
+function panel(ctx, x, y, w, h) {
+  ctx.fillStyle = PALETTE.panel;
+  ctx.strokeStyle = PALETTE.panelEdge;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.roundRect(x, y, w, h, 12);
+  ctx.fill();
+  ctx.stroke();
+}
+
+function renderHud(ctx, world) {
+  const p = world.player;
+  const rows = standings(world);
+  hudHits = [];
+
+  // Top-left: position, lap, time, best.
+  panel(ctx, 16, 16, 176, 118);
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'alphabetic';
+  const pos = rows.findIndex((r) => r.isYou) + 1;
+  ctx.fillStyle = PALETTE.gold;
+  ctx.font = 'italic 900 44px Arial, sans-serif';
+  ctx.fillText(`P${pos}`, 30, 58);
+  ctx.fillStyle = PALETTE.white;
+  ctx.font = '700 22px Arial, sans-serif';
+  ctx.fillText('/6', 96, 58);
+  ctx.fillStyle = PALETTE.gold;
+  ctx.font = '700 19px Arial, sans-serif';
+  ctx.fillText(`LAP ${Math.min(p.lap, LAPS)}/${LAPS}`, 30, 88);
+  ctx.fillStyle = PALETTE.white;
+  ctx.font = '400 15px Arial, sans-serif';
+  ctx.fillText(`TIME   ${fmtTime(world.raceTime)}`, 30, 110);
+  ctx.fillStyle = PALETTE.muted;
+  ctx.fillText(`BEST   ${fmtTime(p.bestLap)}`, 30, 128);
+
+  // Top-right icon buttons, laid out left to right: sound, camera, pause, reset.
+  const icons = [
+    { label: world.soundOn ? 'SOUND ON' : 'MUTED', key: 'sound' },
+    { label: 'CAM', key: 'cam' },
+    { label: 'II', key: 'pause' },
+    { label: 'R', key: 'reset' },
+  ];
+  ctx.font = '700 13px Arial, sans-serif';
+  const btnWidths = icons.map((ic) => ctx.measureText(ic.label).width + 22);
+  let bx = VIEW_W - 16 - btnWidths.reduce((a, b) => a + b + 8, 0) + 8;
+  icons.forEach((ic, i) => {
+    const w = btnWidths[i];
+    hudHits.push({ x: bx, y: 20, w, h: 32, action: ic.key });
+    ctx.fillStyle = PALETTE.panel;
+    ctx.strokeStyle = PALETTE.panelEdge;
+    ctx.beginPath();
+    ctx.roundRect(bx, 20, w, 32, 16);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = PALETTE.white;
+    ctx.textAlign = 'center';
+    ctx.fillText(ic.label, bx + w / 2, 41);
+    bx += w + 8;
+  });
+
+  // Minimap: the loop, glowing, with the field on it.
+  const mx = VIEW_W - 216, my = 64, mw = 200, mh = 148;
+  panel(ctx, mx, my, mw, mh);
+  const pts = world.track.minimap;
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (const [x, y] of pts) {
+    minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+    minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+  }
+  const sc = Math.min((mw - 36) / (maxX - minX), (mh - 36) / (maxY - minY));
+  const ox = mx + mw / 2 - ((minX + maxX) / 2) * sc;
+  const oy = my + mh / 2 - ((minY + maxY) / 2) * sc;
+  const mapXY = (wx, wy) => [ox + wx * sc, oy + wy * sc];
+  ctx.save();
+  ctx.shadowColor = '#ff9a3d';
+  ctx.shadowBlur = 8;
+  ctx.strokeStyle = '#ffd9a0';
+  ctx.lineWidth = 2.5;
+  ctx.beginPath();
+  pts.forEach(([x, y], i) => {
+    const [sx, sy] = mapXY(x, y);
+    if (i === 0) ctx.moveTo(sx, sy);
+    else ctx.lineTo(sx, sy);
+  });
+  ctx.closePath();
+  ctx.stroke();
+  ctx.restore();
+  const dotAt = (z, color, r) => {
+    const idx = Math.floor((((z % world.track.length) + world.track.length) % world.track.length) / SEG_LEN) % SEGMENTS;
+    const [sx, sy] = mapXY(pts[idx][0], pts[idx][1]);
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.arc(sx, sy, r, 0, Math.PI * 2);
+    ctx.fill();
+  };
+  for (const a of world.ai) dotAt(a.z, a.color, 3.5);
+  dotAt(p.z, '#ff7a1a', 5);
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = 1.5;
+  {
+    const idx = Math.floor((((p.z % world.track.length) + world.track.length) % world.track.length) / SEG_LEN) % SEGMENTS;
+    const [sx, sy] = mapXY(pts[idx][0], pts[idx][1]);
+    ctx.beginPath();
+    ctx.arc(sx, sy, 7, 0, Math.PI * 2);
+    ctx.stroke();
   }
 
-  resize();
-  window.addEventListener('resize', resize);
-  return { draw, getHitZones: () => hitZones };
+  // Standings, bottom-left.
+  const sx = 16, sy = VIEW_H - 218, sw = 216, sh = 202;
+  panel(ctx, sx, sy, sw, sh);
+  ctx.fillStyle = PALETTE.gold;
+  ctx.font = 'italic 700 15px Arial, sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText('STANDINGS', sx + 14, sy + 24);
+  ctx.font = '400 14px Arial, sans-serif';
+  rows.forEach((row, i) => {
+    const ry = sy + 48 + i * 25;
+    if (row.isYou) {
+      ctx.strokeStyle = '#ff7a1a';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.roundRect(sx + 6, ry - 15, sw - 12, 21, 6);
+      ctx.stroke();
+    }
+    ctx.fillStyle = PALETTE.muted;
+    ctx.fillText(String(i + 1), sx + 14, ry);
+    ctx.fillStyle = row.color;
+    ctx.beginPath();
+    ctx.arc(sx + 40, ry - 5, 5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = row.isYou ? '#ffb347' : PALETTE.white;
+    ctx.fillText(row.isYou ? 'YOU · YOU' : row.name, sx + 54, ry);
+    ctx.fillStyle = row.isYou ? '#ffb347' : PALETTE.muted;
+    ctx.textAlign = 'right';
+    ctx.fillText(gapToLeader(world, row, rows), sx + sw - 14, ry);
+    ctx.textAlign = 'left';
+  });
+
+  // Speedometer, bottom-right.
+  const cx = VIEW_W - 96, cy = VIEW_H - 92, r = 68;
+  ctx.fillStyle = PALETTE.panel;
+  ctx.beginPath();
+  ctx.arc(cx, cy, r + 10, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = PALETTE.panelEdge;
+  ctx.stroke();
+  const kmh = Math.round(p.speed * 3.6);
+  const frac = p.speed / MAX_SPEED;
+  const a0 = Math.PI * 0.75, a1 = Math.PI * 2.25;
+  ctx.lineWidth = 9;
+  ctx.strokeStyle = 'rgba(255,255,255,0.18)';
+  ctx.beginPath();
+  ctx.arc(cx, cy, r, a0, a1);
+  ctx.stroke();
+  ctx.strokeStyle = '#ff9a3d';
+  ctx.beginPath();
+  ctx.arc(cx, cy, r, a0, a0 + (a1 - a0) * frac);
+  ctx.stroke();
+  const na = a0 + (a1 - a0) * frac;
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(cx, cy);
+  ctx.lineTo(cx + Math.cos(na) * (r - 8), cy + Math.sin(na) * (r - 8));
+  ctx.stroke();
+  ctx.fillStyle = PALETTE.white;
+  ctx.font = '900 34px Arial, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(String(kmh), cx, cy + 12);
+  ctx.font = '400 12px Arial, sans-serif';
+  ctx.fillStyle = PALETTE.muted;
+  ctx.fillText('km/h', cx, cy + 30);
+  const gear = p.speed < 1 ? 'N' : 'G' + Math.min(5, Math.floor(frac * 5) + 1);
+  ctx.fillStyle = PALETTE.gold;
+  ctx.font = '700 15px Arial, sans-serif';
+  ctx.fillText(gear, cx, cy - 26);
+
+  // Hint pill, bottom centre.
+  ctx.font = '400 13px Arial, sans-serif';
+  const hint = 'WASD / ARROWS drive  ·  SPACE handbrake  ·  C camera  ·  R reset  ·  P pause';
+  const hw = ctx.measureText(hint).width + 28;
+  ctx.fillStyle = 'rgba(18, 10, 34, 0.7)';
+  ctx.beginPath();
+  ctx.roundRect(VIEW_W / 2 - hw / 2, VIEW_H - 34, hw, 24, 12);
+  ctx.fill();
+  ctx.fillStyle = PALETTE.muted;
+  ctx.textAlign = 'center';
+  ctx.fillText(hint, VIEW_W / 2, VIEW_H - 17);
+
+  // Lap banner.
+  if (world.flash && world.raceTime < world.flash.until) {
+    ctx.font = '700 20px Arial, sans-serif';
+    const fw = ctx.measureText(world.flash.text).width + 36;
+    ctx.fillStyle = 'rgba(18, 10, 34, 0.85)';
+    ctx.strokeStyle = PALETTE.cyan;
+    ctx.beginPath();
+    ctx.roundRect(VIEW_W / 2 - fw / 2, 66, fw, 40, 20);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = PALETTE.cyan;
+    ctx.textAlign = 'center';
+    ctx.fillText(world.flash.text, VIEW_W / 2, 92);
+  }
+
+  // Countdown.
+  if (world.state === 'countdown') {
+    const n = Math.ceil(world.countdown);
+    ctx.fillStyle = n > 0 ? PALETTE.white : PALETTE.gold;
+    ctx.font = 'italic 900 120px Arial, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.shadowColor = 'rgba(0,0,0,0.5)';
+    ctx.shadowBlur = 24;
+    ctx.fillText(n > 0 ? String(n) : 'GO!', VIEW_W / 2, VIEW_H / 2 + 40);
+    ctx.shadowBlur = 0;
+  }
+
+  // Paused.
+  if (world.state === 'paused') {
+    ctx.fillStyle = 'rgba(10, 5, 20, 0.55)';
+    ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+    ctx.fillStyle = PALETTE.white;
+    ctx.font = '900 54px Arial, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('PAUSED', VIEW_W / 2, VIEW_H / 2 - 6);
+    ctx.font = '400 18px Arial, sans-serif';
+    ctx.fillStyle = PALETTE.muted;
+    ctx.fillText('Press P to resume', VIEW_W / 2, VIEW_H / 2 + 30);
+  }
+}
+
+// --- main world render -------------------------------------------------------
+export function renderWorld(ctx, world) {
+  const p = world.player;
+  const camZ = p.z;
+  const seg = segmentAt(world.track, p.z);
+  const camX = seg.p1.world.x + p.x;
+  // Camera modes: 0 near chase, 1 far chase, 2 high chase.
+  const camY = CAM_HEIGHT + world.cameraMode * 1.4;
+  const carW = 200 - world.cameraMode * 24;
+
+  drawSky(ctx, 640, 318, 62, false);
+  renderRoad(ctx, world, camX, camY, camZ, true);
+  renderRivals(ctx, world, camX, camY, camZ);
+
+  // The player car, big and detailed, low in the frame.
+  const livery = LIVERIES[world.livery];
+  const steerLean = (world._steer || 0) * 0.06;
+  drawCar(ctx, VIEW_W / 2 + p.x * 7, VIEW_H - 48, carW, livery, {
+    num: 7,
+    tilt: steerLean + (p.drifting ? 0.35 : 0),
+    glow: 0.5 + Math.min(0.5, p.speed / MAX_SPEED) * 0.5,
+  });
+
+  if (world.state === 'race' || world.state === 'countdown' || world.state === 'paused') {
+    renderHud(ctx, world);
+  }
+}
+
+// --- menu ---------------------------------------------------------------------
+export function renderMenu(ctx, world, ui) {
+  // Attract camera: a slow drive down the first straight, past the
+  // checkered line so the menu shows open road, not a wall of checkers.
+  const attractZ = (world._attractZ ?? 260) % world.track.length;
+  const camZ = attractZ;
+  const seg = segmentAt(world.track, attractZ);
+  const camX = seg.p1.world.x;
+  drawSky(ctx, 700, 245, 118, true);
+  renderRoad(ctx, world, camX, CAM_HEIGHT, camZ, false);
+
+  // Darken the left side so the UI reads, and the bottom so the footer does.
+  const shade = ctx.createLinearGradient(0, 0, VIEW_W * 0.62, 0);
+  shade.addColorStop(0, 'rgba(12, 6, 24, 0.62)');
+  shade.addColorStop(1, 'rgba(12, 6, 24, 0)');
+  ctx.fillStyle = shade;
+  ctx.fillRect(0, 0, VIEW_W * 0.62, VIEW_H);
+  const bottomShade = ctx.createLinearGradient(0, 520, 0, VIEW_H);
+  bottomShade.addColorStop(0, 'rgba(12, 6, 24, 0)');
+  bottomShade.addColorStop(1, 'rgba(12, 6, 24, 0.55)');
+  ctx.fillStyle = bottomShade;
+  ctx.fillRect(0, 520, VIEW_W, VIEW_H - 520);
+
+  menuHits = [];
+  const hit = (x, y, w, h, action, data) => {
+    menuHits.push({ x, y, w, h, action, data });
+  };
+
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'alphabetic';
+  try { ctx.letterSpacing = '5px'; } catch { /* older canvas */ }
+  ctx.fillStyle = PALETTE.cyan;
+  ctx.font = '700 15px Arial, sans-serif';
+  ctx.fillText('PROCEDURAL 3D · CANVAS 2D · DETERMINISTIC', 64, 108);
+  try { ctx.letterSpacing = '0px'; } catch { /* older canvas */ }
+
+  // Title: gradient across the whole word, sun peeking behind it.
+  const tg = ctx.createLinearGradient(64, 0, 620, 0);
+  tg.addColorStop(0, '#ff8a1e');
+  tg.addColorStop(0.45, '#ff4d7e');
+  tg.addColorStop(1, '#a55cff');
+  ctx.fillStyle = tg;
+  ctx.font = 'italic 900 104px Arial, sans-serif';
+  ctx.fillText('Emberline GP', 60, 268);
+
+  // Subtitle: measured segments so the gold parts land exactly on their words.
+  ctx.font = '700 25px Arial, sans-serif';
+  let sx = 64;
+  const subSegs = [
+    ['SUNSET CIRCUIT — ', '#f6f2ea'],
+    ['5 LAPS', PALETTE.gold],
+    [' · ', '#f6f2ea'],
+    ['6', PALETTE.gold],
+    [' DRIVERS', '#f6f2ea'],
+  ];
+  for (const [text, color] of subSegs) {
+    ctx.fillStyle = color;
+    ctx.fillText(text, sx, 316);
+    sx += ctx.measureText(text).width;
+  }
+
+  // Livery chips.
+  ctx.fillStyle = PALETTE.muted;
+  ctx.font = '700 14px Arial, sans-serif';
+  ctx.fillText('YOUR LIVERY', 64, 372);
+  const chipW = 96, chipH = 62, chipGap = 8;
+  LIVERIES.forEach((liv, i) => {
+    const x = 64 + i * (chipW + chipGap);
+    const y = 384;
+    const sel = i === world.livery;
+    ctx.fillStyle = 'rgba(18, 10, 34, 0.8)';
+    ctx.strokeStyle = sel ? '#ff7a1a' : 'rgba(255,255,255,0.2)';
+    ctx.lineWidth = sel ? 2.5 : 1;
+    ctx.beginPath();
+    ctx.roundRect(x, y, chipW, chipH, 10);
+    ctx.fill();
+    ctx.stroke();
+    drawLiveryChip(ctx, x + chipW / 2, y + 24, 58, 26, liv);
+    ctx.fillStyle = sel ? '#ffb347' : PALETTE.white;
+    ctx.font = '700 10px Arial, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(liv.name, x + chipW / 2, y + chipH - 10);
+    ctx.textAlign = 'left';
+    hit(x, y, chipW, chipH, 'livery', i);
+  });
+
+  // AI pace.
+  ctx.fillStyle = PALETTE.muted;
+  ctx.font = '700 14px Arial, sans-serif';
+  ctx.fillText('AI PACE', 64, 492);
+  const paces = ['ROOKIE', 'PRO', 'LEGEND'];
+  paces.forEach((label, i) => {
+    const x = 64 + i * 132;
+    const y = 504;
+    const sel = ui.pace === label;
+    ctx.fillStyle = 'rgba(18, 10, 34, 0.8)';
+    ctx.strokeStyle = sel ? PALETTE.cyan : 'rgba(255,255,255,0.2)';
+    ctx.lineWidth = sel ? 2.5 : 1;
+    ctx.beginPath();
+    ctx.roundRect(x, y, 120, 40, 10);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = sel ? PALETTE.cyan : PALETTE.white;
+    ctx.font = 'italic 700 16px Arial, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(label, x + 60, y + 26);
+    ctx.textAlign = 'left';
+    hit(x, y, 120, 40, 'pace', label);
+  });
+
+  // Start button.
+  const bx = 64, by = 566, bw = 300, bh = 64;
+  const bg = ctx.createLinearGradient(bx, 0, bx + bw, 0);
+  bg.addColorStop(0, '#ffd23f');
+  bg.addColorStop(1, '#ff4d7e');
+  ctx.fillStyle = bg;
+  ctx.beginPath();
+  ctx.roundRect(bx, by, bw, bh, 14);
+  ctx.fill();
+  ctx.fillStyle = '#1c0f2e';
+  ctx.font = 'italic 900 28px Arial, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('START RACE ▶', bx + bw / 2, by + 42);
+  ctx.textAlign = 'left';
+  ctx.fillStyle = PALETTE.muted;
+  ctx.font = '400 15px Arial, sans-serif';
+  ctx.fillText('ENTER ↵', bx + bw + 18, by + 40);
+  hit(bx, by, bw, bh, 'start');
+
+  // Footer.
+  ctx.fillStyle = PALETTE.muted;
+  ctx.font = '400 14px Arial, sans-serif';
+  ctx.fillText('WASD / ←→ drive  ·  SPACE handbrake drift  ·  C camera  ·  R reset car  ·  P pause', 64, 678);
+  ctx.textAlign = 'right';
+  ctx.fillText('ZERO ASSETS · ZERO NETWORK · SEEDED WORLD', VIEW_W - 64, 656);
+  ctx.fillStyle = PALETTE.gold;
+  ctx.fillText('SUNSET BUILD v3.0', VIEW_W - 64, 680);
+  ctx.textAlign = 'left';
+
+  // Sound toggle, top-right.
+  ctx.fillStyle = PALETTE.panel;
+  ctx.strokeStyle = PALETTE.panelEdge;
+  ctx.beginPath();
+  ctx.roundRect(VIEW_W - 64, 20, 44, 40, 12);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = PALETTE.white;
+  ctx.font = '700 16px Arial, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(world.soundOn ? '♪' : '✕', VIEW_W - 42, 47);
+  ctx.textAlign = 'left';
+  hit(VIEW_W - 64, 20, 44, 40, 'sound');
+}
+
+// --- finish screen ------------------------------------------------------------
+export function renderFinish(ctx, world) {
+  renderWorld(ctx, world);
+  ctx.fillStyle = 'rgba(10, 5, 20, 0.62)';
+  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+  const rows = standings(world);
+  const pos = rows.findIndex((r) => r.isYou) + 1;
+  const p = world.player;
+
+  ctx.textAlign = 'center';
+  ctx.fillStyle = PALETTE.gold;
+  ctx.font = 'italic 900 64px Arial, sans-serif';
+  ctx.fillText('RACE COMPLETE', VIEW_W / 2, 150);
+  ctx.fillStyle = PALETTE.white;
+  ctx.font = '700 30px Arial, sans-serif';
+  ctx.fillText(`You finished P${pos} / 6`, VIEW_W / 2, 205);
+
+  panel(ctx, VIEW_W / 2 - 260, 240, 520, 240);
+  ctx.textAlign = 'left';
+  ctx.fillStyle = PALETTE.muted;
+  ctx.font = '400 18px Arial, sans-serif';
+  ctx.fillText('TOTAL TIME', VIEW_W / 2 - 236, 280);
+  ctx.fillStyle = PALETTE.white;
+  ctx.font = '700 26px Arial, sans-serif';
+  ctx.fillText(fmtTime(p.finishTime), VIEW_W / 2 - 236, 314);
+  ctx.fillStyle = PALETTE.muted;
+  ctx.font = '400 18px Arial, sans-serif';
+  ctx.fillText('BEST LAP', VIEW_W / 2 - 236, 352);
+  ctx.fillStyle = PALETTE.cyan;
+  ctx.font = '700 26px Arial, sans-serif';
+  ctx.fillText(fmtTime(p.bestLap), VIEW_W / 2 - 236, 386);
+  ctx.fillStyle = PALETTE.muted;
+  ctx.font = '400 18px Arial, sans-serif';
+  ctx.fillText('LAPS', VIEW_W / 2 - 236, 424);
+  ctx.fillStyle = PALETTE.white;
+  ctx.font = '700 20px Arial, sans-serif';
+  ctx.fillText(p.lapTimes.map((t) => fmtTime(t)).join('  ·  '), VIEW_W / 2 - 236, 454);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = PALETTE.gold;
+  ctx.font = 'italic 700 22px Arial, sans-serif';
+  ctx.fillText('ENTER — race again', VIEW_W / 2, 520);
 }
