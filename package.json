@@ -1,1 +1,1 @@
-{"description":"Emberline GP — Sunset Circuit: an original top-down racing game for the make.fun best racing game bounty.","license":"MIT","name":"emberline-gp","private":true,"scripts":{"handin":"node main.ts","serve":"node serve.ts"},"type":"module","version":"1.0.0"}
+{"description":"Emberline GP — Sunset Circuit: an original chase-cam pseudo-3D racing game for the make.fun best racing game bounty.","license":"MIT","name":"emberline-gp","private":true,"scripts":{"handin":"node main.ts","serve":"node serve.ts"},"type":"module","version":"1.0.0"}
